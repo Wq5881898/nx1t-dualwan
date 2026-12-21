@@ -6,7 +6,7 @@
 
 ## 快速拉取
 
-在 Windows 上需要 Git、Python 3.13。运行 Shell 模拟测试还需要 Git for Windows 自带的 `sh`。以下命令均在本机运行，最后一条是离线测试。
+在 Windows 上需要 Git、Python 3.13。运行 Shell 模拟测试还需要 Git for Windows 自带的 `sh`。部分 POSIX 测试需要 WSL。以下命令均在本机运行，最后一条是离线测试，使用本机模拟制品。
 
 ```powershell
 git clone https://github.com/Wq5881898/nx1t-dualwan.git

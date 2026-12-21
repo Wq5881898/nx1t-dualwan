@@ -1,5 +1,6 @@
 import copy
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,8 @@ OLD = "11111111-1111-4111-8111-111111111111"
 NEW = "22222222-2222-4222-8222-222222222222"
 REF = "20261124T120000.000000Z-0000000000"
 MAC = "02:11:22:33:44:55"
+FIXTURE_BUSYBOX = b"BusyBox byte fixture for local recovery tests"
+FIXTURE_BUSYBOX_SHA = hashlib.sha256(FIXTURE_BUSYBOX).hexdigest()
 STOCK_RULES = ("0: from all lookup local\n20015: from all fwmark 0xc lookup 12\n"
                "20016: from all fwmark 0xc lookup 12 prohibit\n32766: from all lookup main\n")
 
@@ -184,16 +187,34 @@ os._exit(23)"""
 
     def test_pinned_archive_detects_local_payload_changes(self):
         source = ROOT / "recovery" / "releases" / rec.RELEASE
-        self.assertEqual(set(rec._release_files()), set(rec.STABLE))
+        if (source / "busybox-arm-softfloat").is_file():
+            self.assertEqual(set(rec._release_files()), set(rec.STABLE))
+        else:
+            with self.assertRaisesRegex(ControlError, "incomplete"):
+                rec._release_files()
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "release"
             shutil.copytree(source, target)
-            (target / "wan2-dhcp.sh").write_text("unverified artifact")
-            with self.assertRaisesRegex(ControlError, "SHA256"):
-                rec._release_files(target)
+            (target / "busybox-arm-softfloat").write_bytes(FIXTURE_BUSYBOX)
+            with patch.dict(rec.STABLE, {"busybox-arm-softfloat": FIXTURE_BUSYBOX_SHA}):
+                (target / "SHA256SUMS").write_text(
+                    "".join(f"{sha}  {name}\n" for name, sha in rec.STABLE.items()), encoding="ascii",
+                )
+                self.assertEqual(set(rec._release_files(target)), set(rec.STABLE))
+                (target / "wan2-dhcp.sh").write_text("unverified artifact")
+                with self.assertRaisesRegex(ControlError, "SHA256"):
+                    rec._release_files(target)
 
     @unittest.skipUnless(os.name != "nt" or shutil.which("wsl.exe"), "Linux shell fixture")
     def test_guarded_start_shell_checks_fdb_before_second_link(self):
+        if os.name == "nt":
+            try:
+                installed = subprocess.run(["wsl.exe", "--list", "--quiet"], capture_output=True, timeout=8, check=True)
+            except (OSError, subprocess.SubprocessError):
+                self.skipTest("The Linux shell fixture needs an installed WSL distribution.")
+            if not installed.stdout.replace(b"\x00", b"").strip():
+                self.skipTest("The Linux shell fixture needs an installed WSL distribution.")
+
         def posix(path):
             path = path.as_posix()
             return "/mnt/" + path[0].lower() + path[2:] if os.name == "nt" else path
@@ -202,6 +223,7 @@ os._exit(23)"""
             base = Path(tmp)
             temp = base / "volatile"
             shutil.copytree(ROOT / "recovery" / "releases" / rec.RELEASE, temp)
+            (temp / "busybox-arm-softfloat").write_bytes(FIXTURE_BUSYBOX)
             for n in rec.STABLE:
                 (temp / n).chmod(0o700)
             runner = base / "softbox-runner"
@@ -239,7 +261,9 @@ brctl() {
     esac
 }
 '''
-            actual = rec._start_script(NEW).replace("BB=/tmp/busybox-arm-softfloat", "BB=" + quote(posix(runner)))
+            with patch.dict(rec.STABLE, {"busybox-arm-softfloat": FIXTURE_BUSYBOX_SHA}):
+                actual = rec._start_script(NEW)
+            actual = actual.replace("BB=/tmp/busybox-arm-softfloat", "BB=" + quote(posix(runner)))
             actual = actual.replace("/tmp/busybox-arm-softfloat awk", "softbox awk")
             actual = actual.replace("/tmp/", posix(temp) + "/").replace("/proc/", posix(proc) + "/")
             actual = actual.replace("/sys/class/net/", posix(net) + "/")

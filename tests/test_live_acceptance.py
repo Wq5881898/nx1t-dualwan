@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from test_recovery import ROOT, OLD, snapshot
+from test_recovery import FIXTURE_BUSYBOX, FIXTURE_BUSYBOX_SHA, ROOT, OLD, snapshot
 
 import live_acceptance as live
 import recovery
@@ -75,7 +75,6 @@ class LiveAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_install_preserves_busybox_executable_prefix_and_readback(self):
         name = "busybox-arm-softfloat"
-        payload = recovery._release_files()[name]
         session = Mock(local_ip="192.168.2.2")
         session._operation = AsyncMock(return_value=Result("", 0))
 
@@ -83,8 +82,9 @@ class LiveAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         def server(*args):
             yield "http://192.168.2.2:4567/fixture"
 
-        with patch.object(recovery, "serve_file", server):
-            await recovery._install(session, name, payload, OLD)
+        with (patch.object(recovery, "serve_file", server),
+              patch.dict(recovery.STABLE, {name: FIXTURE_BUSYBOX_SHA})):
+            await recovery._install(session, name, FIXTURE_BUSYBOX, OLD)
         transfer = session._operation.call_args_list
         self.assertEqual(len(transfer), 4)
         self.assertRegex(transfer[1].args[0], r"wget -O /tmp/\.nx1t-restore-[0-9a-f]+/busybox-arm-softfloat ")
