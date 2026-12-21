@@ -8,7 +8,7 @@
 
 ## 1. 复联和确认状态
 
-- 使用已验证的管理 WLAN 连接 `192.168.2.1`，按主文档 14.1–14.4 恢复 Telnet 与 root。先在本机读 `resume`，再保存新 `checkpoint`，比对 boot ID、uplink、WAN1 原厂 DHCP 和 FDB、LAN Web 与 Telnet。WAN1 异常、管理阻塞或写入结果未知时，先只读取证和核对日志。
+- 使用已验证的管理 WLAN 连接 `192.168.2.1`，按 [恢复入口](../docs/RECOVERY.md#wan1-防护先于公网接入)恢复 Telnet 与 root。先在本机读 `resume`，再保存新 `checkpoint`，比对 boot ID、uplink、WAN1 原厂 DHCP 和 FDB、LAN Web 与 Telnet。WAN1 异常、管理阻塞或写入结果未知时，先只读取证和核对日志。
 - 只读执行 `python tools/routerctl.py t09-firewall --mode modem-routed-private --status`。身份核对以本次 `client.owner`、`udhcpc.pid`、执行文件、启动时间、完整 argv 和回调路径为准。查看 `/tmp/wan2-reviewed/dhcp.log`、`lease.state`、`lease.pending`、RPDB、table 102 和 `wb_fdb`。若运行、租约、路由及防护均健康，结束恢复。
 
 ## 2. 同一 boot 下已停止或部分停止
@@ -19,7 +19,7 @@
 ## 3. 整机重启后 `/tmp` 已清空
 
 - 用新 boot ID 和冷启动检查点确认原厂 WAN1、LAN 已恢复，br_wan2 不存在，nbif2 为 DOWN、原厂 Route port，table 102 与 19012/19013 无项目残留，且无旧 DHCP、候选 DHCP 或不明运行状态。若出现部分对象，转入第 2 节的归属核对。按本次状态和单独授权制定写入计划，先持有设备写锁并落盘检查点与意图。
-- 使用项目已验证的管理口临时 HTTP 与 `wget` 传输机制，把归档中的匹配 BusyBox 放到 `/tmp/busybox-arm-softfloat`，只从 `codexwork/reviewed-scripts/` 暂存四个匹配的新版脚本到新的私有目录 `/tmp/wan2-reviewed`。分别核对两份本地清单、远端大小、SHA256、四脚本 LF 与 `/bin/sh -n`，核对文件为普通文件并赋所需执行权限。先核实 `/tmp` 实际映射到 `/var/tmp`，使 `WAN2_BB` 与 `/proc/PID/exe` 一致。第 14 章旧版恢复操作只适用于另行授权的 Table 12 回退。
+- 使用项目已验证的管理口临时 HTTP 与 `wget` 传输机制，把[官方包或本机备份](../docs/DEPLOYMENT.md#2-准备本机文件)中校验匹配的 BusyBox 放到 `/tmp/busybox-arm-softfloat`，只从 `reviewed-scripts/` 暂存四个匹配的新版脚本到新的私有目录 `/tmp/wan2-reviewed`。分别核对两份本地清单、远端大小、SHA256、四脚本 LF 与 `/bin/sh -n`，核对文件为普通文件并赋所需执行权限。先核实 `/tmp` 实际映射到 `/var/tmp`，使 `WAN2_BB` 与 `/proc/PID/exe` 一致。旧版 Table 12 的恢复操作只适用于另行授权的 Table 12 回退。
 
 ## 4. 启动和恢复验收
 
