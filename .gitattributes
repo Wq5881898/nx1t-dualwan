@@ -1,0 +1,6 @@
+*.sh -text
+SHA256SUMS -text
+*.md text eol=lf
+*.py text eol=lf
+*.go text eol=lf
+*.json text eol=lf

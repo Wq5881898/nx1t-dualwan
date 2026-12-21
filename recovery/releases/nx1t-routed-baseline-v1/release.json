@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "id": "nx1t-routed-baseline-v1",
+  "archived_utc": "2026-11-24T22:10:56.536+00:00",
+  "files": {
+    "busybox-arm-softfloat": "98fb02116495550c10073f3b793ca84cdbafb65b1bba0ae3f76f3105f4f85572",
+    "wan2-dhcp.sh": "1e026aacad3aa7ae70ef3a36391cd12ee41e5d59327ed27748a0fdd435e5eac2",
+    "wan2-start.sh": "04d034abc7557a7b4b31807ce5c5a40353fedafdcc621a3585615bbaa5f30d8e"
+  },
+  "mode": "modem-routed-private",
+  "source": "owner-retained original baseline",
+  "acceptance": "Owner-designated hardware-tested baseline; T06 accepted; T08 rechecked runtime digests.",
+  "adapter": "stable-routed-wan2",
+  "snapshot_replay": false
+}

@@ -1,0 +1,2253 @@
+--- archive/phase2-candidate/wan2-dhcp.sh
++++ reviewed-scripts/wan2-dhcp.sh
+@@ -1,346 +1,206 @@
+ #!/bin/sh
+-# NX1-T: Hardened DHCP callback for WAN2 only. No persistent Flash changes.
+-# Deployed path: /tmp/wan2-dhcp.sh
+-# - Uses dedicated routing table (default 102) and rule priority (default 19012)
+-#   to avoid colliding with stock cspd WCD3 (table 12, pref 20015/20016).
+-# - Validates IPv4 addresses, state file integrity, and rolls back on partial failure.
+-# - Avoids unnecessary route churn on unchanged DHCP renew.
+-# - Never modifies /etc/resolv.conf, main default route, or stock tables 10/11/252.
+-
++# NX1-T reviewed callback. Install with its manager in a private directory in /tmp.
+ set -eu
+-# Disable pathname expansion globally (prevents globbing on corrupted state files or DHCP env vars)
+ set -f
+-
+-DEV="${WAN2_BR:-br_wan2}"
+-TABLE="${WAN2_TABLE:-102}"
+-PREF="${WAN2_PREF:-19012}"
+-STATE="${WAN2_STATE:-/tmp/wan2-lease.state}"
+-LOCKDIR="${WAN2_DHCP_LOCK:-/tmp/wan2-dhcp.lock}"
+-NAT_HOOK="${WAN2_NAT_HOOK:-}"
+-BB="${WAN2_BB:-/tmp/busybox-arm-softfloat}"
+-
+-run_awk() {
+-    if [ -x "$BB" ]; then
+-        "$BB" awk "$@"
++umask 077
++D=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
++BR=br_wan2
++TABLE=102
++PREF=19012
++GUARD=19013
++PROTO=242
++LABEL=br_wan2:nx
++BB=${WAN2_BB:-/tmp/busybox-arm-softfloat}
++OEM=${WAN2_OEM_BB:-/bin/busybox}
++STATE=$D/lease.state
++PENDING=$D/lease.pending
++action=${1:-}
++die() { printf 'WAN2 DHCP: %s\n' "$*" >&2; exit 1; }
++[ "${interface:-}" = "$BR" ] || die "unexpected interface"
++[ "${WAN2_BR:-$BR}" = "$BR" ] && [ "${WAN2_TABLE:-$TABLE}" = "$TABLE" ] &&
++    [ "${WAN2_PREF:-$PREF}" = "$PREF" ] || die "foreign interface, table or priority"
++[ "$D" != /tmp ] || die "use the dedicated release directory"
++[ -z "${WAN2_NAT_HOOK:-}" ] || die "NAT requires a separately reviewed stage"
++for f in "$STATE" "$PENDING" "$D/generation" "$D/dhcp.lock"; do
++    [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || die "untrusted runtime path $f"
++done
++case "$action" in
++    preflight|verify|activate|pause|cleanup|bound|renew|deconfig|leasefail|nak) ;;
++    *) exit 0 ;;
++esac
++# read-only inspectors do not create a lock file on a pristine installation.
++if [ "$action" = verify ] && [ ! -f "$D/dhcp.lock" ]; then die "client has no lock file"; fi
++exec 9>>"$D/dhcp.lock"
++tries=0
++until "$OEM" flock -n 9; do
++    tries=$((tries + 1)); [ "$tries" -lt 8 ] || die "DHCP lock busy"
++    sleep 1
++done
++trap 'exit 129' HUP
++trap 'exit 130' INT
++trap 'exit 143' TERM
++
++ipv4() {
++    printf '%s\n' "$1" | "$BB" awk -F. '
++        NR!=1 || NF!=4 || $1==0 || $1==127 || $1>=224 { exit 1 }
++        { for (i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i>255 || $i ~ /^0[0-9]/) exit 1 }'
++}
++
++load_state() {
++    oldip=; oldgw=
++    [ ! -e "$PENDING" ] || die "unresolved lease.pending; compare journal and kernel"
++    [ -e "$STATE" ] || return 0
++    "$BB" awk 'NF!=5 || NR!=1 || $1!="v3" || $4!="102" || $5!="19012" {bad=1}
++        END {exit (bad || NR!=1)}' "$STATE" || die "unowned or malformed lease.state"
++    IFS=' ' read -r tag oldip oldgw table priority < "$STATE" || die "incomplete lease.state"
++    ipv4 "$oldip" && ipv4 "$oldgw" && [ "$oldip" != "$oldgw" ] || die "invalid stored addresses"
++}
++
++# Inspect all objects before deleting any. Missing owned objects are allowed for cleanup,
++# foreign or duplicate objects are not. Retain return codes of each system query.
++inspect() {
++    observed_ip=$1; observed_gw=$2
++    addr_dump=$(ip -4 addr show) || die "cannot read IPv4 addresses"
++    rules=$(ip rule show) || die "cannot read IPv4 rules"
++    routes=$(ip route show table "$TABLE") || die "cannot read table $TABLE"
++    addr_flags=$(printf '%s\n' "$addr_dump" | "$BB" awk -v a="$1" -v br="$BR" -v label="$LABEL" '
++        /^[0-9]+:/ {d=$2; sub(/:$/, "", d); sub(/@.*/, "", d)}
++        $1=="inet" {
++            split($2,parts,"/")
++            if (d==br) {
++                if (!a || $2!=a"/32" || $NF!=label || count++) exit 1
++                printf "addr "
++            } else if (parts[1]==a) exit 1
++        }') || die "foreign or duplicated IPv4 address on WAN2 or the lease is used by another interface"
++    rule_flags=$(printf '%s\n' "$rules" | "$BB" awk -v a="$1" -v t="$TABLE" -v p="$PREF:" -v g="$GUARD:" '
++        NF {
++            if ($1==p && a!="" && NF==5 && $2=="from" && ($3==a || $3==a"/32") &&
++                $4=="lookup" && $5==t && !lookup++) {printf "lookup "; next}
++            if ($1==g && a!="" && NF==4 && $2=="from" && ($3==a || $3==a"/32") &&
++                $4=="prohibit" && !guard++) {printf "guard "; next}
++            if ($1==p || $1==g || (a!="" && $2=="from" && ($3==a || $3==a"/32"))) exit 1
++            for (i=1;i<NF;i++) if (($i=="lookup" || $i=="table") && $(i+1)==t) exit 1
++        }') || die "foreign or duplicate RPDB rule, source, or table reference"
++    route_flags=$(printf '%s\n' "$routes" | "$BB" awk -v a="$1" -v gw="$2" -v br="$BR" -v proto="$PROTO" '
++        NF {
++            if (a=="") exit 1
++            if (($1==gw || $1==gw"/32") && NF==9 && $2=="dev" && $3==br &&
++                $4=="proto" && $5==proto && $6=="scope" && $7=="link" &&
++                $8=="src" && $9==a && !host++) {printf "host "; next}
++            if ($1=="default" && $2=="via" && $3==gw && $4=="dev" && $5==br &&
++                NF==8 && $6=="proto" && $7==proto && $8=="onlink" && !def++) {printf "default "; next}
++            exit 1
++        }') || die "table $TABLE contains foreign, duplicate or unexpected routes"
++    owned=" $addr_flags $rule_flags $route_flags "
++}
++owns() { case "$owned" in *" $1 "*) return 0;; *) return 1;; esac; }
++complete() {
++    for piece in addr lookup guard host default; do owns "$piece" || return 1; done
++}
++usable() {
++    complete || return 1
++    selected=$(ip route get 1.1.1.1 from "$1") || return 1
++    printf '%s\n' "$selected" | "$BB" awk -v br="$BR" '
++        NR==1 {for (i=1; i<NF; i++) if ($i=="dev" && $(i+1)==br) ok=1} END {exit !ok}'
++}
++write_intent() {
++    # Atomic no-clobber creation in the private runtime directory. Any crash,
++    # including a short write, leaves a marker that vetoes automatic replay.
++    (set -C; printf 'v3 %s %s %s %s\n' "$1" "$2" "$TABLE" "$PREF" > "$PENDING") ||
++        die "cannot publish lease intent"
++}
++remove_parts() {
++    a=$1; gw=$2; parts=" $3 "
++    # First remove routes with a prefsrc while it is still local. The source
++    # guard remains active until all forwarding routes and the address are gone.
++    case "$parts" in *' default '*) ip route del default via "$gw" dev "$BR" proto "$PROTO" table "$TABLE" || return 1;; esac
++    case "$parts" in *' host '*) ip route del "$gw/32" dev "$BR" proto "$PROTO" scope link src "$a" table "$TABLE" || return 1;; esac
++    case "$parts" in *' addr '*) ip addr del "$a/32" dev "$BR" || return 1;; esac
++    case "$parts" in *' lookup '*) ip rule del pref "$PREF" from "$a/32" lookup "$TABLE" || return 1;; esac
++    case "$parts" in *' guard '*) ip rule del pref "$GUARD" from "$a/32" prohibit || return 1;; esac
++    return 0
++}
++withdraw() {
++    inspect "$oldip" "$oldgw"
++    [ -n "$oldip" ] || return 0
++    write_intent "$oldip" "$oldgw"
++    if owns addr && ! owns guard; then
++        ip rule add pref "$GUARD" from "$oldip/32" prohibit || die "cannot protect lease during cleanup"
++        owned="$owned guard "
++    fi
++    remove_parts "$oldip" "$oldgw" "$owned" || die "incomplete cleanup; retain lease intent"
++    inspect "" ""
++    rm -f "$STATE" && rm "$PENDING" || die "could not finalize cleanup"
++}
++gateway() {
++    if [ "${staticroutes+x}" = x ] || [ "${msstaticroutes+x}" = x ]; then
++        if [ "${staticroutes+x}" = x ]; then set -- $staticroutes; else set -- $msstaticroutes; fi
++        # This initial candidate supports exactly one default. Refuse the whole
++        # lease for other routes rather than silently violating their selection.
++        [ "$#" = 2 ] && [ "$1" = 0.0.0.0/0 ] && ipv4 "$2" || return 1
++        printf '%s\n' "$2"
+     else
+-        awk "$@"
++        set -- ${router:-}
++        [ "$#" -gt 0 ] && ipv4 "$1" || return 1
++        printf '%s\n' "$1"
+     fi
+ }
+-
+-log()  { printf 'WAN2-DHCP: %s\n' "$*"; }
+-err()  { printf 'WAN2-DHCP ERROR: %s\n' "$*" >&2; }
+-
+-[ "${interface:-}" = "$DEV" ] || {
+-    err "Unexpected interface '${interface:-<empty>}' (expected $DEV)"
+-    exit 1
+-}
+-
+-is_uint() {
+-    case "$1" in
+-        ''|*[!0-9]*) return 1 ;;
+-        *) return 0 ;;
+-    esac
+-}
+-
+-is_valid_ipv4() {
+-    ip_chk="$1"
+-    old_ifs=$IFS
+-    IFS=.
+-    set -- $ip_chk
+-    IFS=$old_ifs
+-    [ $# -eq 4 ] || return 1
+-    for oct in "$1" "$2" "$3" "$4"; do
+-        is_uint "$oct" || return 1
+-        # Reject leading zeros like 010
+-        case "$oct" in
+-            0?*) return 1 ;;
+-        esac
+-        [ "$oct" -ge 0 ] && [ "$oct" -le 255 ] || return 1
+-    done
+-    [ "$ip_chk" != "0.0.0.0" ] && [ "$ip_chk" != "255.255.255.255" ] || return 1
+-    return 0
+-}
+-
+-is_uint "$TABLE" && [ "$TABLE" -ge 1 ] && [ "$TABLE" -le 252 ] || { err "Invalid TABLE=$TABLE"; exit 1; }
+-is_uint "$PREF"  && [ "$PREF"  -ge 10 ] && [ "$PREF"  -le 32760 ] || { err "Invalid PREF=$PREF"; exit 1; }
+-
+-LOCK_HELD=0
+-cleanup_lock() {
+-    if [ "$LOCK_HELD" -eq 1 ]; then
+-        rm -f "$LOCKDIR/pid" 2>/dev/null || :
+-        rmdir "$LOCKDIR" 2>/dev/null || :
+-        LOCK_HELD=0
++add_piece() {
++    piece=$1; shift
++    "$@" || return 1
++    added="$added $piece"
++}
++install() {
++    nip=$1; ngw=$2
++    inspect "$nip" "$ngw"
++    for piece in addr lookup guard host default; do ! owns "$piece" || die "unowned pre-existing $piece"; done
++    write_intent "$nip" "$ngw"
++    added=
++    if add_piece guard ip rule add pref "$GUARD" from "$nip/32" prohibit &&
++       add_piece lookup ip rule add pref "$PREF" from "$nip/32" lookup "$TABLE" &&
++       add_piece addr ip addr add "$nip/32" dev "$BR" label "$LABEL" &&
++       add_piece host ip route add "$ngw/32" dev "$BR" proto "$PROTO" scope link src "$nip" table "$TABLE" &&
++       add_piece default ip route add default via "$ngw" dev "$BR" proto "$PROTO" onlink table "$TABLE"; then
++        inspect "$nip" "$ngw"
++        if usable "$nip" && mv "$PENDING" "$STATE"; then return 0; fi
+     fi
+-}
+-
+-acquire_lock() {
+-    i=0
+-    while ! mkdir "$LOCKDIR" 2>/dev/null; do
+-        if [ -r "$LOCKDIR/pid" ]; then
+-            lp=$(cat "$LOCKDIR/pid" 2>/dev/null || :)
+-            if ! is_uint "$lp" || [ "$lp" -le 1 ] || ! kill -0 "$lp" 2>/dev/null; then
+-                rm -rf "$LOCKDIR" 2>/dev/null || :
+-                continue
+-            fi
++    # Never remove an object for which this call did not obtain success.
++    inspect "$nip" "$ngw"
++    remove_parts "$nip" "$ngw" "$added" || die "rollback incomplete; retain lease.pending"
++    inspect "" ""
++    rm "$PENDING" || die "rollback completed; intent needs inspection"
++    die "lease installation failed and was rolled back"
++}
++
++case "$action" in
++    pause) rm -f "$D/generation"; exit ;;
++    bound|renew|deconfig|leasefail|nak)
++        [ -f "$D/generation" ] && [ -n "${WAN2_GENERATION:-}" ] &&
++            [ "$(cat "$D/generation")" = "$WAN2_GENERATION" ] || die "stale or stopped callback"
++        ;;
++esac
++load_state
++case "$action" in
++    preflight) inspect "$oldip" "$oldgw"; [ -z "$oldip" ] || die "existing lease requires verified handover" ;;
++    verify) [ -n "$oldip" ] || die "no committed lease"; inspect "$oldip" "$oldgw"; usable "$oldip" || die "incomplete WAN2 route";;
++    activate)
++        inspect "" ""
++        [ -z "$oldip" ] && [ ! -e "$D/generation" ] || die "existing lease or generation"
++        (set -C; printf '%s\n' "${WAN2_GENERATION:?}" > "$D/generation") || die "could not publish generation"
++        ;;
++    cleanup|deconfig|nak|leasefail) withdraw ;;
++    bound|renew)
++        if ! ipv4 "${ip:-}" || ! newgw=$(gateway) || [ "$ip" = "$newgw" ]; then
++            withdraw
++            die "invalid lease or unsupported classless routes; previous verified lease withdrawn"
+         fi
+-        i=$((i + 1))
+-        [ "$i" -lt 25 ] || { err "Lock timeout on $LOCKDIR"; exit 1; }
+-        sleep 1
+-    done
+-    printf '%s\n' "$$" > "$LOCKDIR/pid"
+-    LOCK_HELD=1
+-    trap cleanup_lock EXIT INT TERM HUP
+-}
+-
+-# Parse and strictly validate state file.
+-# Supports both v2 format ("ip gw table pref") and v1 baseline format ("ip gw").
+-oldip=""
+-oldgw=""
+-oldtable="$TABLE"
+-oldpref="$PREF"
+-
+-load_state() {
+-    [ -e "$STATE" ] || return 0
+-    [ -f "$STATE" ] && [ -r "$STATE" ] || {
+-        err "State path $STATE is not a readable regular file"
+-        return 1
+-    }
+-    line=""
+-    extra_line=""
+-    # Read first line and verify no trailing garbage lines
+-    {
+-        IFS= read -r line || :
+-        IFS= read -r extra_line || :
+-    } < "$STATE"
+-    [ -n "$line" ] && [ -z "$extra_line" ] || {
+-        err "Corrupted state file $STATE (empty or multi-line)"
+-        return 1
+-    }
+-    # Split whitespace fields cleanly
+-    set -- $line
+-    if [ $# -eq 2 ]; then
+-        oldip="$1"
+-        oldgw="$2"
+-        oldtable="12"
+-        oldpref="20014"
+-    elif [ $# -eq 4 ]; then
+-        oldip="$1"
+-        oldgw="$2"
+-        oldtable="$3"
+-        oldpref="$4"
+-    else
+-        err "Corrupted state file $STATE (expected 2 or 4 fields, got $#)"
+-        return 1
+-    fi
+-    is_valid_ipv4 "$oldip" || { err "Corrupted state file $STATE: invalid IP '$oldip'"; return 1; }
+-    is_valid_ipv4 "$oldgw" || { err "Corrupted state file $STATE: invalid GW '$oldgw'"; return 1; }
+-    is_uint "$oldtable" && [ "$oldtable" -ge 1 ] && [ "$oldtable" -le 252 ] || {
+-        err "Corrupted state file $STATE: invalid table '$oldtable'"
+-        return 1
+-    }
+-    is_uint "$oldpref" && [ "$oldpref" -ge 10 ] && [ "$oldpref" -le 32760 ] || {
+-        err "Corrupted state file $STATE: invalid pref '$oldpref'"
+-        return 1
+-    }
+-    return 0
+-}
+-
+-write_state_atomic() {
+-    wip="$1"
+-    wgw="$2"
+-    wtbl="$3"
+-    wpref="$4"
+-    tmp="${STATE}.tmp.$$"
+-    printf '%s %s %s %s\n' "$wip" "$wgw" "$wtbl" "$wpref" > "$tmp" || {
+-        rm -f "$tmp" 2>/dev/null || :
+-        return 1
+-    }
+-    mv -f "$tmp" "$STATE" || {
+-        rm -f "$tmp" 2>/dev/null || :
+-        return 1
+-    }
+-}
+-
+-# Remove all duplicate ip rules matching exact pref/ip/table
+-del_rules_for() {
+-    rip="$1"
+-    rtbl="$2"
+-    rpref="$3"
+-    n=0
+-    while ip rule del pref "$rpref" from "$rip/32" lookup "$rtbl" 2>/dev/null; do
+-        n=$((n + 1))
+-        [ "$n" -lt 16 ] || break
+-    done
+-}
+-
+-clear_lease_tuple() {
+-    cip="$1"
+-    cgw="$2"
+-    ctbl="$3"
+-    cpref="$4"
+-    if [ -n "$cip" ]; then
+-        del_rules_for "$cip" "$ctbl" "$cpref"
+-        ip addr del "$cip/32" dev "$DEV" 2>/dev/null || :
+-    fi
+-    if [ -n "$cgw" ]; then
+-        ip route del default via "$cgw" dev "$DEV" table "$ctbl" 2>/dev/null || :
+-        ip route del "$cgw/32" dev "$DEV" table "$ctbl" 2>/dev/null || :
+-    fi
+-}
+-
+-# Extract gateway from $router or RFC3442 $staticroutes / $msstaticroutes ("0.0.0.0/0 <gw>")
+-resolve_gateway() {
+-    if [ -n "${router:-}" ]; then
+-        for cand in $router; do
+-            if is_valid_ipv4 "$cand"; then
+-                printf '%s\n' "$cand"
+-                return 0
+-            fi
+-        done
+-    fi
+-    # Fallback: RFC3442 classless static routes (BusyBox udhcpc exports pairs: "<dest/prefix> <gw>")
+-    for sr_list in "${staticroutes:-}" "${msstaticroutes:-}"; do
+-        [ -n "$sr_list" ] || continue
+-        set -- $sr_list
+-        while [ $# -ge 2 ]; do
+-            dest="$1"
+-            via="$2"
+-            shift 2
+-            if [ "$dest" = "0.0.0.0/0" ] && is_valid_ipv4 "$via"; then
+-                printf '%s\n' "$via"
+-                return 0
+-            fi
+-        done
+-    done
+-    return 1
+-}
+-
+-# Verify whether current kernel state already matches (ip, gw, TABLE, PREF)
+-kernel_state_intact() {
+-    kip="$1"
+-    kgw="$2"
+-    ip -4 addr show dev "$DEV" 2>/dev/null | run_awk -v ip="${kip}/32" '
+-        $1=="inet" && $2==ip { ok=1 }
+-        END { exit !ok }
+-    ' || return 1
+-    ip route show table "$TABLE" 2>/dev/null | run_awk -v gw="$kgw" -v dev="$DEV" '
+-        ($1==gw || $1==gw"/32") && $2=="dev" && $3==dev { host_ok=1 }
+-        $1=="default" && $2=="via" && $3==gw && $4=="dev" && $5==dev { def_ok=1 }
+-        END { exit !(host_ok && def_ok) }
+-    ' || return 1
+-    ip rule show 2>/dev/null | run_awk -v p="${PREF}:" -v ip="$kip" -v t="$TABLE" '
+-        $1==p && $2=="from" && ($3==ip || $3==ip"/32") && $4=="lookup" && $5==t { ok=1 }
+-        END { exit !ok }
+-    ' || return 1
+-    return 0
+-}
+-
+-apply_lease_with_rollback() {
+-    nip="$1"
+-    ngw="$2"
+-    if ! ip addr replace "$nip/32" dev "$DEV"; then
+-        err "Failed to add $nip/32 on $DEV"
+-        return 1
+-    fi
+-    if ! ip route replace "$ngw/32" dev "$DEV" scope link src "$nip" table "$TABLE"; then
+-        err "Failed to add gateway host route $ngw/32 in table $TABLE"
+-        clear_lease_tuple "$nip" "$ngw" "$TABLE" "$PREF"
+-        return 1
+-    fi
+-    if ! ip route replace default via "$ngw" dev "$DEV" onlink table "$TABLE"; then
+-        err "Failed to add default route via $ngw in table $TABLE"
+-        clear_lease_tuple "$nip" "$ngw" "$TABLE" "$PREF"
+-        return 1
+-    fi
+-    del_rules_for "$nip" "$TABLE" "$PREF"
+-    if ! ip rule add pref "$PREF" from "$nip/32" lookup "$TABLE"; then
+-        err "Failed to add ip rule pref $PREF from $nip/32 lookup $TABLE"
+-        clear_lease_tuple "$nip" "$ngw" "$TABLE" "$PREF"
+-        return 1
+-    fi
+-    return 0
+-}
+-
+-acquire_lock
+-
+-action="${1:-}"
+-case "$action" in
+-    deconfig)
+-        if ! load_state; then
+-            err "Aborting deconfig due to corrupted state file; inspect $STATE manually"
+-            exit 1
+-        fi
+-        clear_lease_tuple "$oldip" "$oldgw" "$oldtable" "$oldpref"
+-        rm -f "$STATE"
+-        if [ -n "$NAT_HOOK" ] && [ -x "$NAT_HOOK" ]; then
+-            "$NAT_HOOK" deconfig "$DEV" "$oldip" "$oldgw" "$oldtable" || :
+-        fi
+-        log "deconfig completed on $DEV (cleared ${oldip:-none})"
+-        ;;
+-
+-    bound|renew)
+-        if ! load_state; then
+-            err "Aborting $action due to corrupted state file $STATE"
+-            exit 1
+-        fi
+-        nip="${ip:-}"
+-        is_valid_ipv4 "$nip" || {
+-            err "$action: missing or invalid IPv4 address '${nip:-<empty>}'"
+-            exit 1
+-        }
+-        ngw=$(resolve_gateway) || {
+-            err "$action: missing or invalid gateway (router='${router:-}')"
+-            exit 1
+-        }
+-
+-        # On renew with identical parameters, avoid churning routes if kernel state is intact
+-        if [ "$action" = "renew" ] && \
+-           [ "$oldip" = "$nip" ] && [ "$oldgw" = "$ngw" ] && \
+-           [ "$oldtable" = "$TABLE" ] && [ "$oldpref" = "$PREF" ] && \
+-           kernel_state_intact "$nip" "$ngw"; then
+-            log "renew unchanged: $nip via $ngw (table $TABLE pref $PREF)"
++        inspect "$oldip" "$oldgw"
++        if [ "$oldip" = "$ip" ] && [ "$oldgw" = "$newgw" ] && usable "$ip"; then
++            printf 'WAN2 DHCP: lease unchanged %s via %s\n' "$ip" "$newgw"
+             exit 0
+         fi
+-
+-        # Clear old configuration if any tuple field changed
+-        if [ -n "$oldip" ] || [ -n "$oldgw" ]; then
+-            if [ "$oldip" != "$nip" ] || [ "$oldgw" != "$ngw" ] || \
+-               [ "$oldtable" != "$TABLE" ] || [ "$oldpref" != "$PREF" ]; then
+-                clear_lease_tuple "$oldip" "$oldgw" "$oldtable" "$oldpref"
+-            fi
+-        fi
+-
+-        # Apply kernel configuration FIRST; write state file ONLY after success
+-        if ! apply_lease_with_rollback "$nip" "$ngw"; then
+-            # Ensure no stale state remains pointing to removed config
+-            if [ "$oldip" != "$nip" ] || [ "$oldgw" != "$ngw" ]; then
+-                rm -f "$STATE"
+-            fi
+-            exit 1
+-        fi
+-
+-        if ! write_state_atomic "$nip" "$ngw" "$TABLE" "$PREF"; then
+-            err "Failed to persist state file $STATE; rolling back kernel config"
+-            clear_lease_tuple "$nip" "$ngw" "$TABLE" "$PREF"
+-            exit 1
+-        fi
+-
+-        if [ -n "$NAT_HOOK" ] && [ -x "$NAT_HOOK" ]; then
+-            "$NAT_HOOK" "$action" "$DEV" "$nip" "$ngw" "$TABLE" || \
+-                err "Optional NAT hook $NAT_HOOK returned non-zero"
+-        fi
+-
+-        log "$action: $nip via $ngw (dev=$DEV table=$TABLE pref=$PREF lease=${lease:-?})"
+-        ;;
+-
+-    leasefail|nak)
+-        err "$action on $DEV (message='${message:-none}'); WAN1 untouched"
+-        exit 0
+-        ;;
+-
+-    *)
+-        exit 0
++        [ -z "$oldip" ] || withdraw
++        install "$ip" "$newgw"
++        printf 'WAN2 DHCP: %s %s via %s table %s\n' "$action" "$ip" "$newgw" "$TABLE"
+         ;;
+ esac
+-
+-exit 0
+--- archive/phase2-candidate/wan2-diagnostics.sh
++++ reviewed-scripts/wan2-diagnostics.sh
+@@ -1,142 +1,112 @@
+ #!/bin/sh
+-# NX1-T: Read-Only Dual-WAN Diagnostics Collector
+-# Deployed path: /tmp/wan2-diagnostics.sh
+-# Strictly READ-ONLY:
+-#   - NEVER clears dmesg (no 'dmesg -c')
+-# Preserve the project bridge and avoid device-specific unsafe diagnostics.
+-#   - NEVER writes to /proc/ffe/ffe_entry_remove or mutates network/firewall state.
++# Read-only collector for staged candidates. Each command reports its exit code.
++set -u
++BB=${WAN2_BB:-/tmp/busybox-arm-softfloat}
++DIR=${WAN2_DIR:-$(dirname "$0")}
++PROC=${WAN2_PROC:-/proc}
++SYS=${WAN2_SYS_NET:-/sys/class/net}
++IPT=${WAN2_IPTABLES:-iptables}
++IP6T=${WAN2_IP6TABLES:-ip6tables}
++TMP=${WAN2_TMP:-/tmp}
++failures=0
+ 
+-set -u
++sec() { printf '\n=== %s ===\n' "$1"; }
++run() {
++    printf '$'; printf ' %s' "$@"; printf '\n'
++    "$@"
++    rc=$?
++    printf '[rc=%d]\n' "$rc"
++    [ "$rc" -eq 0 ] || failures=$((failures+1))
++}
++optional() {
++    if [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ]; then run cat "$1"
++    else printf '[unavailable] %s\n' "$1"; fi
++}
++dhcp() {
++    pfile=$1
++    if [ ! -f "$pfile" ] || [ -L "$pfile" ]; then printf '[missing or symbolic PID file] %s\n' "$pfile"; return; fi
++    p=$(cat "$pfile") || { failures=$((failures+1)); return; }
++    case "$p" in ''|0*|1|*[!0-9]*) printf '[invalid PID] %s\n' "$pfile"; failures=$((failures+1)); return ;; esac
++    printf 'PID file %s = %s\n' "$pfile" "$p"
++    if [ ! -r "$PROC/$p/cmdline" ]; then printf '[no current process] %s\n' "$p"; return; fi
++    # Expose only the expected DHCP fields. A recycled PID may run an unrelated program.
++    argv=$("$BB" tr '\000' '\n' < "$PROC/$p/cmdline") || { failures=$((failures+1)); return; }
++    printf '%s\n' "$argv" | "$BB" awk '
++        NR==1 {n=split($0,a,"/"); app=a[n]; ud=(app=="udhcpc")}
++        NR==2 && app ~ /^busybox/ && $0=="udhcpc" {ud=1}
++        want=="iface" {iface=$0;want="";next}
++        want=="hook"  {hook=$0;want="";next}
++        $0=="-i" {want="iface";next}
++        $0=="-s" {want="hook";next}
++        END {if(ud && iface=="br_wan2" && hook ~ /^\/tmp\/[a-zA-Z0-9_./-]+$/)
++                 print "udhcpc interface=" iface " callback=" hook
++             else {print "[PID identity differs]";exit 1}}' || failures=$((failures+1))
++}
++sec '1. System, boot and memory'
++run uname -a
++run uptime
++optional "$PROC/sys/kernel/random/boot_id"
++run head -n 8 "$PROC/meminfo"
+ 
+-BB="${WAN2_BB:-/tmp/busybox-arm-softfloat}"
+-FW_SCRIPT="${WAN2_FW_SCRIPT:-/tmp/wan2-firewall.sh}"
+-PID="${WAN2_PID:-/tmp/wan2-udhcpc.pid}"
+-LOG="${WAN2_LOG:-/tmp/wan2-dhcp.log}"
+-STATE="${WAN2_STATE:-/tmp/wan2-lease.state}"
+-BR="${WAN2_BR:-br_wan2}"
+-PORT="${WAN2_PORT:-nbif2}"
+-TABLE="${WAN2_TABLE:-102}"
+-PROC_DIR="${WAN2_PROC:-/proc}"
+-SYS_NET="${WAN2_SYS_NET:-/sys/class/net}"
++sec '2. Interface state and addresses'
++run ip link show
++run ip -4 addr show
++run ip -6 addr show
+ 
+-IPT="${WAN2_IPTABLES:-iptables}"
+-IP6T="${WAN2_IP6TABLES:-ip6tables}"
++sec '3. Linux bridges'
++run brctl show
++if [ -d "$SYS/br_wan2/brif" ]; then run ls "$SYS/br_wan2/brif"; fi
+ 
+-sec() {
+-    printf '\n==================== %s ====================\n' "$1"
+-}
++sec '4. Vendor WAN bridge'
++for f in wb_config wb_fdb wb_status; do optional "$PROC/net/wan_bridge/$f"; done
+ 
+-sec "1. SYSTEM (uname / uptime / memory)"
+-uname -a 2>/dev/null || :
+-uptime 2>/dev/null || :
+-[ -r "$PROC_DIR/meminfo" ] && head -n 5 "$PROC_DIR/meminfo" || :
++sec '5. Routing and rules'
++run ip rule show
++run ip -6 rule show
++for t in main 10 11 12 102 252 all; do run ip route show table "$t"; done
++run ip -6 route show table all
+ 
+-sec "2. NETWORK INTERFACES & ADDRESSES"
+-ip link show 2>/dev/null || :
+-printf -- '--- IPv4 ---\n'
+-ip -4 addr show 2>/dev/null || :
+-printf -- '--- IPv6 ---\n'
+-ip -6 addr show 2>/dev/null || :
++sec '6. Kernel network parameters'
++for iface in all default nbif1 nbif2 br_wan2; do
++    for key in rp_filter arp_filter arp_ignore arp_announce; do optional "$PROC/sys/net/ipv4/conf/$iface/$key"; done
++done
++optional "$PROC/sys/net/ipv4/ip_forward"
++for key in bridge-nf-call-iptables bridge-nf-call-ip6tables; do optional "$PROC/sys/net/bridge/$key"; done
++for iface in br_wan2 nbif2; do optional "$PROC/sys/net/ipv6/conf/$iface/disable_ipv6"; done
+ 
+-sec "3. LINUX BRIDGES & MEMBERS"
+-brctl show 2>/dev/null || :
+-if [ -d "$SYS_NET/$BR/brif" ]; then
+-    printf '%s members: ' "$BR"
+-    ls "$SYS_NET/$BR/brif" 2>/dev/null || :
+-fi
++sec '7. DHCP identity and state (legacy and candidate)'
++dhcp "$TMP/wan2-udhcpc.pid"
++optional "$TMP/wan2-lease.state"
++dhcp "$DIR/udhcpc.pid"
++optional "$DIR/lease.state"
+ 
+-sec "4. VENDOR WAN_BRIDGE (wb_config / wb_fdb / wb_status)"
+-for f in wb_config wb_fdb wb_status; do
+-    p="$PROC_DIR/net/wan_bridge/$f"
+-    printf -- '--- %s ---\n' "$p"
+-    [ -r "$p" ] && cat "$p" || printf '(unavailable)\n'
++sec '8. DHCP logs'
++for log in "$TMP/wan2-dhcp.log" "$DIR/dhcp.log"; do
++    if [ -f "$log" ] && [ ! -L "$log" ]; then run tail -n 40 "$log"; else printf '[unavailable] %s\n' "$log"; fi
+ done
+ 
+-sec "5. ROUTING TABLES & POLICY RULES"
+-printf -- '--- ip rule show ---\n'
+-ip rule show 2>/dev/null || :
+-for t in main 10 11 12 "$TABLE" 252; do
+-    printf -- '--- table %s ---\n' "$t"
+-    ip route show table "$t" 2>/dev/null || :
++sec '9. Packet filters and listening sockets'
++for t in filter nat mangle; do run "$IPT" -t "$t" -S; done
++run "$IPT" -t filter -L -n -v
++run "$IP6T" -t filter -S
++run ebtables -L --Lc
++# This appliance's pinned soft-float BusyBox supports -lntu. routerctl's
++# laptop-side baseline separately relates socket inodes to process descriptors.
++run "$BB" netstat -lntu
++
++sec '10. FFE counters'
++for f in ffe_enable l2_enable l3_enable local_enable hff_enable l2_entry_cnt l3_entry_cnt; do
++    optional "$PROC/ffe/$f"
+ done
+ 
+-sec "6. KERNEL SYSCTLS (rp_filter / arp / bridge-nf / ipv6)"
+-for p in \
+-    "$PROC_DIR/sys/net/ipv4/conf/all/rp_filter" \
+-    "$PROC_DIR/sys/net/ipv4/conf/default/rp_filter" \
+-    "$PROC_DIR/sys/net/ipv4/conf/nbif1/rp_filter" \
+-    "$PROC_DIR/sys/net/ipv4/conf/$BR/rp_filter" \
+-    "$PROC_DIR/sys/net/ipv4/conf/all/arp_filter" \
+-    "$PROC_DIR/sys/net/ipv4/conf/all/arp_ignore" \
+-    "$PROC_DIR/sys/net/ipv4/conf/all/arp_announce" \
+-    "$PROC_DIR/sys/net/bridge/bridge-nf-call-iptables" \
+-    "$PROC_DIR/sys/net/bridge/bridge-nf-call-ip6tables" \
+-    "$PROC_DIR/sys/net/bridge/bridge-nf-call-arptables" \
+-    "$PROC_DIR/sys/net/ipv6/conf/$BR/disable_ipv6" \
+-    "$PROC_DIR/sys/net/ipv6/conf/$PORT/disable_ipv6"
+-do
+-    if [ -r "$p" ]; then
+-        printf '%-58s = %s\n' "$p" "$(cat "$p" 2>/dev/null)"
+-    fi
+-done
+-
+-sec "7. WAN2 DHCP PROCESS & STATE"
+-printf 'State file (%s): ' "$STATE"
+-[ -r "$STATE" ] && cat "$STATE" || printf '(missing)\n'
+-printf 'PID file   (%s): ' "$PID"
+-if [ -r "$PID" ]; then
+-    p=$(cat "$PID" 2>/dev/null || :)
+-    printf '%s\n' "$p"
+-    if [ -n "$p" ] && [ -r "$PROC_DIR/$p/cmdline" ]; then
+-        if [ -x "$BB" ]; then
+-            printf 'cmdline: %s\n' "$("$BB" tr '\000' ' ' < "$PROC_DIR/$p/cmdline" 2>/dev/null || :)"
+-        else
+-            printf 'cmdline: (BusyBox %s missing for tr)\n' "$BB"
+-        fi
+-    else
+-        printf 'cmdline: (process not running)\n'
+-    fi
++sec '11. Kernel messages'
++if messages=$(dmesg); then
++    printf '%s\n' "$messages" | "$BB" awk '/br_dev_setup|br_wan2|wan_bridge/{print}' | tail -n 30
++    printf '[dmesg rc=0]\n'
+ else
+-    printf '(missing)\n'
++    rc=$?
++    printf '[dmesg rc=%d]\n' "$rc"
++    failures=$((failures+1))
+ fi
+-
+-sec "8. WAN2 DHCP LOG (tail -n 40)"
+-[ -r "$LOG" ] && tail -n 40 "$LOG" || printf '(no log)\n'
+-
+-sec "9. FIREWALL RULES & LISTENING SERVICES"
+-if [ -x "$FW_SCRIPT" ]; then
+-    WAN2_BR="$BR" WAN2_PORT="$PORT" WAN2_BB="$BB" WAN2_PID="$PID" \
+-        WAN2_SYS_NET="$SYS_NET" WAN2_PROC="$PROC_DIR" "$FW_SCRIPT" status 2>/dev/null || :
+-fi
+-printf -- '--- iptables -t filter -S ---\n'
+-"$IPT" -t filter -S 2>/dev/null || :
+-printf -- '--- iptables -t nat -S ---\n'
+-"$IPT" -t nat -S 2>/dev/null || :
+-printf -- '--- iptables -t mangle -S ---\n'
+-"$IPT" -t mangle -S 2>/dev/null || :
+-printf -- '--- ip6tables -t filter -S ---\n'
+-"$IP6T" -t filter -S 2>/dev/null || :
+-printf -- '--- Listening Sockets (netstat -lntup) ---\n'
+-if [ -x "$BB" ]; then
+-    "$BB" netstat -lntup 2>/dev/null || :
+-else
+-    netstat -lntup 2>/dev/null || :
+-fi
+-
+-sec "10. SAFE FFE COUNTERS (read-only)"
+-for f in ffe_enable l2_enable l3_enable local_enable hff_enable ffe_age_time l2_entry_cnt l3_entry_cnt; do
+-    p="$PROC_DIR/ffe/$f"
+-    if [ -r "$p" ]; then
+-        printf '%-28s = %s\n' "$p" "$(cat "$p" 2>/dev/null)"
+-    fi
+-done
+-if [ -r "$PROC_DIR/ffe/l3_entry_list" ]; then
+-    printf -- '--- /proc/ffe/l3_entry_list (first 40 lines) ---\n'
+-    head -n 40 "$PROC_DIR/ffe/l3_entry_list" 2>/dev/null || :
+-fi
+-
+-sec "11. KERNEL LOGS (read-only dmesg)"
+-printf -- '--- Filtered (br_dev_setup / br_wan2 / nbif2 / wan_bridge / ffe) ---\n'
+-dmesg 2>/dev/null | grep -E 'br_dev_setup|br_wan2|nbif2|wan_bridge|ffe|soft lockup' | tail -n 40 || :
+-printf -- '--- Recent dmesg (last 50 lines) ---\n'
+-dmesg 2>/dev/null | tail -n 50 || :
++printf 'Failed required queries: %d\n' "$failures"
++[ "$failures" -eq 0 ]
+--- archive/phase2-candidate/wan2-firewall.sh
++++ reviewed-scripts/wan2-firewall.sh
+@@ -1,385 +1,319 @@
+ #!/bin/sh
+-# NX1-T WAN2 Firewall Protection Script (IPv4 + IPv6 + Bridge Safety)
+-# Deployed path: /tmp/wan2-firewall.sh
+-# Strictly uses kernel-verified vmlinux 4.1.25 netfilter modules ONLY:
+-#   - filter table (IPv4/IPv6), -m state, -p udp/icmp/ipv6-icmp, -j DROP/ACCEPT/RETURN
+-#   - optional -j FFESKIP --set-ffeskip 1 (verified in vmlinux xt_FFESKIP @ 0xc0329334)
+-# Does NOT use uncompiled modules (-m conntrack, -m comment, -j CONNMARK, -j LOG, -t raw)
+-# Does NOT use iptables -w (stock iptables v1.4.13 lacks --wait)
+-# Does NOT flush global iptables or touch stock chains/default policies.
+-
++# NX1-T reviewed IPv4-only WAN2 policy. All network writes are for a later,
++# separately authorized deployment. status is read-only.
+ set -eu
+-
+-BR="${WAN2_BR:-br_wan2}"
+-PORT="${WAN2_PORT:-nbif2}"
+-BB="${WAN2_BB:-/tmp/busybox-arm-softfloat}"
+-PID_FILE="${WAN2_PID:-/tmp/wan2-udhcpc.pid}"
+-LOCKDIR="${WAN2_FW_LOCK:-/tmp/wan2-fw.lock}"
+-SYS_NET="${WAN2_SYS_NET:-/sys/class/net}"
+-PROC_DIR="${WAN2_PROC:-/proc}"
+-
+-# Optional controls (safe defaults for public WAN2)
+-ALLOW_ICMP_PING="${WAN2_ALLOW_ICMP_PING:-0}"
+-ENABLE_FFESKIP="${WAN2_FFESKIP:-0}"
+-
+-CHAIN_IN="WAN2_INPUT"
+-CHAIN_FWD="WAN2_FORWARD"
+-CHAIN_IN6="WAN2_INPUT6"
+-CHAIN_FWD6="WAN2_FORWARD6"
+-
+-IPT="${WAN2_IPTABLES:-iptables}"
+-IP6T="${WAN2_IP6TABLES:-ip6tables}"
+-
+-log()  { printf 'WAN2-FW: %s\n' "$*"; }
+-warn() { printf 'WAN2-FW WARNING: %s\n' "$*" >&2; }
+-fail() { printf 'WAN2-FW ERROR: %s\n' "$*" >&2; exit 1; }
+-
+-LOCK_HELD=0
+-cleanup_lock() {
+-    if [ "$LOCK_HELD" -eq 1 ]; then
+-        rm -f "$LOCKDIR/pid" 2>/dev/null || :
+-        rmdir "$LOCKDIR" 2>/dev/null || :
+-        LOCK_HELD=0
++umask 077
++BR=${WAN2_BR:-br_wan2}
++PORT=${WAN2_PORT:-nbif2}
++DIR=${WAN2_DIR:-$(CDPATH= cd -P "$(dirname "$0")" && pwd)}
++OWN=$DIR/fw-owned-v1
++SYS=${WAN2_SYS_NET:-/sys/class/net}
++PROC=${WAN2_PROC:-/proc}
++BB=${WAN2_BB:-/tmp/busybox-arm-softfloat}
++OEM=${WAN2_OEM_BB:-/bin/busybox}
++IPT=${WAN2_IPTABLES:-iptables}
++IP6T=${WAN2_IP6TABLES:-ip6tables}
++SKIP=${WAN2_FFESKIP:-1}
++PING=${WAN2_ALLOW_ICMP_PING:-0}
++HOLD=NXW2_HOLD_1
++IN=NXW2_IN4_1
++[ "$PING" = 0 ] || IN=NXW2_PING4_1
++
++die() { printf 'WAN2-FW: %s\n' "$*" >&2; exit 1; }
++[ "$BR/$PORT" = br_wan2/nbif2 ] || die 'unexpected interface pair'
++[ "$DIR" != /tmp ] || die 'stage this release in a separate private directory'
++case "$SKIP/$PING" in 0/0|0/1|1/0|1/1) ;; *) die 'invalid policy option' ;; esac
++
++family() {
++    case "$1" in 4) xt=$IPT ;; 6) xt=$IP6T ;; *) die 'unknown family' ;; esac
++}
++
++body() {
++    case "$1" in
++        NXW2_HOLD_1|NXW2_V6_1) printf '%s\n' '-j DROP' ;;
++        NXW2_SKIP_1) printf '%s\n' '-j FFESKIP --set-ffeskip 1' ;;
++        NXW2_IN4_1|NXW2_PING4_1)
++            # Established connections predating deployment can include management
++            # sessions. Block management destinations even in tracked traffic.
++            printf '%s\n' '-m state --state INVALID -j DROP' \
++                '-p udp --sport 67 --dport 68 -j ACCEPT' \
++                '-p tcp --dport 1:1023 -j DROP' '-p udp --dport 1:1023 -j DROP' \
++                '-p tcp -m multiport --dports 3517,7547,8080,17998,52869 -j DROP' \
++                '-p udp -m multiport --dports 1900,3517,5353 -j DROP' \
++                '-p tcp -m state --state ESTABLISHED -j RETURN' \
++                '-p udp -m state --state ESTABLISHED -j RETURN' \
++                '-p icmp --icmp-type 0 -m state --state ESTABLISHED -j RETURN' \
++                '-p icmp -m state --state RELATED -j RETURN'
++            if [ "$1" = NXW2_PING4_1 ]; then
++                printf '%s\n' '-p icmp --icmp-type 8 -m limit --limit 5/sec --limit-burst 10 -j ACCEPT'
++            fi
++            printf '%s\n' '-j DROP' ;;
++        NXW2_FWD4_1)
++            printf '%s\n' '-o br0 -m state --state ESTABLISHED -j RETURN' \
++                '-o br0 -p icmp -m state --state RELATED -j RETURN' '-j DROP' ;;
++        *) die 'unknown private chain' ;;
++    esac
++}
++
++# Only discard xtables' redundant protocol match printer and normalize the two
++# known synonymous values. Additional rules, matches, targets or order changes
++# must fail. Unknown vendor serialization is an actionable failed verification.
++chain_body() {
++    raw=$("$xt" -t "$1" -S "$2") || return 1
++    printf '%s\n' "$raw" | "$BB" awk -v c="$2" '
++        $1=="-A" && $2==c {
++            line=""
++            for(i=3;i<=NF;i++) {
++                if($i=="-m" && ($(i+1)=="tcp" || $(i+1)=="udp" || $(i+1)=="icmp")) { i++; continue }
++                v=$i
++                if($(i-1)=="--set-ffeskip" && v ~ /^0x0*1$/) v="1"
++                if($(i-1)=="--icmp-type" && v=="echo-request") v="8"
++                if($(i-1)=="--icmp-type" && v=="echo-reply") v="0"
++                line=line (line==""?"":" ") v
++            }
++            print line
++        }'
++}
++
++# Chain bodies are immutable once attached. A known, unreferenced, partially
++# created prefix can be completed. A collision or unexpected body is preserved.
++ensure_chain() {
++    tab=$2 name=$3
++    family "$1"
++    marker=$OWN/$1-$tab-$name
++    listing=$("$xt" -t "$tab" -S) || die "cannot read $1/$tab"
++    if printf '%s\n' "$listing" | grep -Fqx -- "-N $name"; then
++        [ -f "$marker" ] && [ ! -L "$marker" ] || die "unowned chain $name"
++    else
++        "$xt" -t "$tab" -N "$name" || die "cannot reserve $name"
++        : > "$marker" || die "cannot record ownership of $name"
+     fi
+-}
+-
+-acquire_lock() {
+-    i=0
+-    while ! mkdir "$LOCKDIR" 2>/dev/null; do
+-        if [ -r "$LOCKDIR/pid" ]; then
+-            lp=$(cat "$LOCKDIR/pid" 2>/dev/null || :)
+-            case "$lp" in
+-                ''|*[!0-9]*)
+-                    rm -rf "$LOCKDIR" 2>/dev/null || :
+-                    continue
+-                    ;;
+-                *)
+-                    if [ "$lp" -le 1 ] || ! kill -0 "$lp" 2>/dev/null; then
+-                        rm -rf "$LOCKDIR" 2>/dev/null || :
+-                        continue
+-                    fi
+-                    ;;
+-            esac
++    expected=$(body "$name")
++    seen=$(chain_body "$tab" "$name") || die "cannot inspect $name"
++    [ "$seen" != "$expected" ] || return 0
++    if printf '%s\n' "$listing" | "$BB" awk -v name="$name" '
++        {for(i=1;i<NF;i++) if(($i=="-j" || $i=="-g") && $(i+1)==name) used=1}
++        END{exit !used}'; then die "referenced chain $name differs from approved policy"; fi
++    accumulated=''
++    append=0
++    [ -n "$seen" ] || append=1
++    while IFS= read -r rule; do
++        if [ "$append" = 1 ]; then
++            # Each word comes from body() above; no external text is evaluated.
++            "$xt" -t "$tab" -A "$name" $rule || die "append failed: $name"
++        else
++            accumulated=${accumulated:+$accumulated'
++'}$rule
++            [ "$accumulated" != "$seen" ] || append=1
+         fi
+-        i=$((i + 1))
+-        [ "$i" -lt 25 ] || fail "Lock timeout waiting for $LOCKDIR"
+-        sleep 1
+-    done
+-    printf '%s\n' "$$" > "$LOCKDIR/pid"
+-    LOCK_HELD=1
+-    trap cleanup_lock EXIT INT TERM HUP
+-}
+-
+-require_cmd() {
+-    command -v "$1" >/dev/null 2>&1 || fail "Required command not found: $1"
+-}
+-
+-run_awk() {
+-    if [ -x "$BB" ]; then
+-        "$BB" awk "$@"
+-    else
+-        awk "$@"
++    done <<EOF
++$expected
++EOF
++    [ "$append" = 1 ] && [ "$(chain_body "$tab" "$name")" = "$expected" ] ||
++        die "unrecognized policy or serialization in $name"
++}
++
++topology() {
++    [ -d "$SYS/br0" ] && [ -d "$SYS/nbif1" ] && [ -d "$SYS/$PORT" ] ||
++        { printf 'WAN2-FW: cannot establish device identity\n' >&2; return 1; }
++    if [ -e "$SYS/$BR" ]; then
++        [ -d "$SYS/$BR/brif" ] || return 1
++        for item in "$SYS/$BR"/brif/*; do
++            [ -e "$item" ] || continue
++            [ "${item##*/}" = "$PORT" ] || return 1
++        done
++        flags=$(cat "$SYS/$BR/flags") || return 1
++        valid_flags "$flags" || return 1
++        if [ $((flags & 1)) -ne 0 ]; then [ -e "$SYS/$BR/brif/$PORT" ] || return 1; fi
+     fi
+-}
+-
+-# Remove all jump rules from parent chain to target chain (for idempotency/dedup)
+-remove_all_jumps() {
+-    tool="$1"
+-    parent="$2"
+-    target="$3"
+-    while "$tool" -t filter -C "$parent" -i "$BR" -j "$target" 2>/dev/null; do
+-        "$tool" -t filter -D "$parent" -i "$BR" -j "$target" || break
+-    done
+-}
+-
+-# Ensure exactly one jump rule exists at top of parent chain (position 1)
+-ensure_top_jump() {
+-    tool="$1"
+-    parent="$2"
+-    target="$3"
+-    # Check if already present at exact position 1 and unique
+-    cnt=$("$tool" -t filter -S "$parent" 2>/dev/null | grep -c -- "^-A $parent -i $BR -j $target\$" || :)
+-    first=$("$tool" -t filter -S "$parent" 2>/dev/null | grep -- "^-A $parent " | head -n 1 || :)
+-    if [ "$cnt" -eq 1 ] && [ "$first" = "-A $parent -i $BR -j $target" ]; then
+-        return 0
++    for node in bridge-nf-call-iptables bridge-nf-call-ip6tables; do
++        value=$(cat "$PROC/sys/net/bridge/$node") || return 1
++        [ "$value" = 1 ] || return 1
++    done
++    return 0
++}
++valid_flags() {
++    case "$1" in
++        0x*) hex=${1#0x}; case "$hex" in ''|*[!0-9a-fA-F]*) return 1 ;; esac ;;
++        ''|*[!0-9]*) return 1 ;;
++    esac
++}
++
++# Rows are in insertion order, second-ranked hook before first-ranked hook.
++# A second WAN2 bridge port could carry pure L2 traffic and fails topology().
++filters() {
++    printf '%s\n' "4 filter INPUT -i $IN 1" "4 filter FORWARD -i NXW2_FWD4_1 1" \
++        '6 filter INPUT -i NXW2_V6_1 1' '6 filter OUTPUT -o NXW2_V6_1 1' \
++        '6 filter FORWARD -o NXW2_V6_1 2' '6 filter FORWARD -i NXW2_V6_1 1'
++}
++marks() {
++    printf '%s\n' '4 mangle PREROUTING -i NXW2_SKIP_1 1' '4 mangle POSTROUTING -o NXW2_SKIP_1 1'
++}
++holds() {
++    for f in 4 6; do
++        printf '%s\n' "$f filter INPUT -i $HOLD 1" "$f filter OUTPUT -o $HOLD 1" \
++            "$f filter FORWARD -o $HOLD 2" "$f filter FORWARD -i $HOLD 1"
++    done
++}
++all_filters() {
++    filters
++    inactive_ping
++}
++inactive_ping() {
++    if [ "$IN" = NXW2_IN4_1 ]; then other=NXW2_PING4_1; else other=NXW2_IN4_1; fi
++    printf '4 filter INPUT -i %s 1\n' "$other"
++}
++
++references_ok() {
++    definitions="$(all_filters)
++$(marks)
++$(holds)"
++    for ft in '4 filter' '6 filter' '4 mangle'; do
++        set -- $ft
++        family "$1"
++        rules=$("$xt" -t "$2" -S) || return 1
++        printf '%s\n' "$rules" | "$BB" awk -v defs="$definitions" -v f="$1" -v t="$2" -v b="$BR" '
++            BEGIN {
++                n=split(defs, rows, "\n")
++                for(i=1;i<=n;i++) {
++                    split(rows[i],a," ")
++                    if(a[1]==f && a[2]==t) {
++                        targets[a[5]]=1
++                        allowed["-A " a[3] " " a[4] " " b " -j " a[5]]=1
++                    }
++                }
++            }
++            $1=="-A" {
++                for(i=3;i<NF;i++)
++                    if(($i=="-j" || $i=="-g") && ($(i+1) in targets) && !($0 in allowed)) exit 1
++            }' || return 1
++    done
++}
++
++# See current exact hook count and position. Any xtables read error propagates.
++hook_stats() {
++    lines=$("$xt" -t "$1" -S "$2") || return 1
++    printf '%s\n' "$lines" | "$BB" awk -v p="$2" -v want="-A $2 $3 $BR -j $4" '
++        $1=="-A" && $2==p {n++; if($0==want){count++;if(!first)first=n}}
++        END{print count+0,first+0}'
++}
++
++hooks() {
++    operation=$1 rows=$2
++    while read -r f tab parent direction target rank; do
++        family "$f"
++        stats=$(hook_stats "$tab" "$parent" "$direction" "$target") || return 1
++        count=${stats% *} first=${stats#* }
++        case "$operation" in
++            verify) [ "$stats" = "1 $rank" ] || return 1 ;;
++            held) [ "$first" = "$rank" ] || return 1 ;;
++            absent) [ "$count" = 0 ] || return 1 ;;
++            insert) "$xt" -t "$tab" -I "$parent" 1 "$direction" "$BR" -j "$target" || return 1 ;;
++            delete)
++                [ "$count" = 0 ] && continue
++                [ -f "$OWN/$f-$tab-$target" ] || return 1
++                # Delete by the entire rule, never by a stale line number.
++                while [ "$count" -gt 0 ]; do
++                    "$xt" -t "$tab" -D "$parent" "$direction" "$BR" -j "$target" || return 1
++                    count=$((count-1))
++                done ;;
++        esac
++    done <<EOF
++$rows
++EOF
++}
++
++policy_chains() {
++    printf '%s\n' "4 filter $IN" '4 filter NXW2_FWD4_1' '6 filter NXW2_V6_1'
++    if [ "$SKIP" = 1 ]; then printf '%s\n' '4 mangle NXW2_SKIP_1'; fi
++}
++healthy() {
++    topology || return 1
++    [ -d "$OWN" ] && [ ! -L "$OWN" ] && references_ok || return 1
++    while read -r f table name; do
++        family "$f"
++        [ -f "$OWN/$f-$table-$name" ] && [ ! -L "$OWN/$f-$table-$name" ] || return 1
++        seen=$(chain_body "$table" "$name") || return 1
++        [ "$seen" = "$(body "$name")" ] || return 1
++    done <<EOF
++$(policy_chains)
++EOF
++    hooks verify "$(filters)" && hooks absent "$(holds)" && hooks absent "$(inactive_ping)" || return 1
++    if [ "$SKIP" = 1 ]; then hooks verify "$(marks)"; else hooks absent "$(marks)"; fi
++}
++locks() {
++    [ -d "$DIR" ] && [ ! -L "$DIR" ] || die 'invalid candidate directory'
++    if [ "$1" = remove ]; then
++        exec 8>>"$DIR/lifecycle.lock"
++        "$OEM" flock -n 8 || die 'lifecycle lock busy or unavailable'
+     fi
+-    # Insert at top first so protection never has a gap, then remove duplicates below pos 1
+-    "$tool" -t filter -I "$parent" 1 -i "$BR" -j "$target"
+-    # Clean any older duplicate jump rules further down
+-    while :; do
+-        c=$("$tool" -t filter -S "$parent" 2>/dev/null | grep -c -- "^-A $parent -i $BR -j $target\$" || :)
+-        [ "$c" -gt 1 ] || break
+-        # Delete the last matching occurrence via line number
+-        ln=$("$tool" -t filter -L "$parent" --line-numbers -n 2>/dev/null | run_awk -v t="$target" '$2==t {n=$1} END{print n}')
+-        [ -n "$ln" ] && [ "$ln" -gt 1 ] || break
+-        "$tool" -t filter -D "$parent" "$ln"
+-    done
+-}
+-
+-apply_ipv4() {
+-    require_cmd "$IPT"
+-
+-    # Install a temporary top DROP guard only if chain already exists and we are rebuilding it
+-    guard_in=0
+-    guard_fwd=0
+-    if "$IPT" -t filter -S "$CHAIN_IN" >/dev/null 2>&1; then
+-        "$IPT" -t filter -I INPUT 1 -i "$BR" -j DROP
+-        guard_in=1
+-        "$IPT" -t filter -F "$CHAIN_IN"
+-    else
+-        "$IPT" -t filter -N "$CHAIN_IN"
++    exec 9>>"$DIR/firewall.lock"
++    "$OEM" flock -n 9 || die 'firewall lock busy or unavailable'
++    trap 'exit 129' HUP
++    trap 'exit 130' INT
++    trap 'exit 143' TERM
++}
++apply() {
++    topology || die 'unexpected WAN2 topology'
++    if healthy; then printf '%s\n' 'WAN2 firewall already verified'; return 0; fi
++    references_ok || die 'foreign private-chain reference or unreadable table'
++    [ ! -L "$OWN" ] || die 'ownership registry is a symlink'
++    [ -d "$OWN" ] || mkdir "$OWN" || die 'cannot create private ownership registry'
++    # Bootstrap is multiple per-family updates: first install with upstream isolated
++    # or Modem routed. No multi-family kernel transaction exists. No global edits.
++    for f in 4 6; do
++        ensure_chain "$f" filter "$HOLD"
++        group=$(holds | "$BB" awk -v f="$f" '$1==f')
++        hooks insert "$group" && hooks held "$group" || die "could not quarantine IPv$f WAN2"
++    done
++    while read -r f table name; do ensure_chain "$f" "$table" "$name"; done <<EOF
++$(policy_chains)
++EOF
++    hooks held "$(holds)" || die 'quarantine displaced before activation'
++    hooks delete "$(marks)" || die 'failed to detach old skip hooks'
++    if [ "$SKIP" = 1 ]; then
++        hooks insert "$(marks)" && hooks verify "$(marks)" || die 'FFESKIP verification failed'
+     fi
+-
+-    # Build WAN2_INPUT rules (default-deny public inbound to router)
+-    if [ "$ENABLE_FFESKIP" = "1" ]; then
+-        "$IPT" -t filter -A "$CHAIN_IN" -i "$BR" -j FFESKIP --set-ffeskip 1
+-    fi
+-    "$IPT" -t filter -A "$CHAIN_IN" -i "$BR" -m state --state ESTABLISHED,RELATED -j ACCEPT
+-    "$IPT" -t filter -A "$CHAIN_IN" -i "$BR" -m state --state INVALID -j DROP
+-    # Allow DHCPv4 server replies (sport 67 -> dport 68) only
+-    "$IPT" -t filter -A "$CHAIN_IN" -i "$BR" -p udp --sport 67 --dport 68 -j ACCEPT
+-    if [ "$ALLOW_ICMP_PING" = "1" ]; then
+-        "$IPT" -t filter -A "$CHAIN_IN" -i "$BR" -p icmp --icmp-type 8 -m limit --limit 5/sec --limit-burst 10 -j ACCEPT
+-    fi
+-    # Block all other unsolicited public inbound to router (Telnet/Web/DNS/UPnP/TR-069/etc.)
+-    "$IPT" -t filter -A "$CHAIN_IN" -i "$BR" -j DROP
+-
+-    ensure_top_jump "$IPT" INPUT "$CHAIN_IN"
+-    if [ "$guard_in" -eq 1 ]; then
+-        "$IPT" -t filter -D INPUT -i "$BR" -j DROP 2>/dev/null || :
+-    fi
+-
+-    # Build WAN2_FORWARD rules (default-deny unauthorized forwarding from WAN2)
+-    if "$IPT" -t filter -S "$CHAIN_FWD" >/dev/null 2>&1; then
+-        "$IPT" -t filter -I FORWARD 1 -i "$BR" -j DROP
+-        guard_fwd=1
+-        "$IPT" -t filter -F "$CHAIN_FWD"
+-    else
+-        "$IPT" -t filter -N "$CHAIN_FWD"
+-    fi
+-
+-    if [ "$ENABLE_FFESKIP" = "1" ]; then
+-        "$IPT" -t filter -A "$CHAIN_FWD" -i "$BR" -j FFESKIP --set-ffeskip 1
+-    fi
+-    "$IPT" -t filter -A "$CHAIN_FWD" -i "$BR" -m state --state ESTABLISHED,RELATED -j ACCEPT
+-    "$IPT" -t filter -A "$CHAIN_FWD" -i "$BR" -m state --state INVALID -j DROP
+-    "$IPT" -t filter -A "$CHAIN_FWD" -i "$BR" -j DROP
+-
+-    ensure_top_jump "$IPT" FORWARD "$CHAIN_FWD"
+-    if [ "$guard_fwd" -eq 1 ]; then
+-        "$IPT" -t filter -D FORWARD -i "$BR" -j DROP 2>/dev/null || :
+-    fi
+-
+-    # Optional: if FFESKIP is enabled, also mark WAN2 egress in FORWARD/OUTPUT so HFF won't offload WAN2
+-    if [ "$ENABLE_FFESKIP" = "1" ]; then
+-        if ! "$IPT" -t mangle -C POSTROUTING -o "$BR" -j FFESKIP --set-ffeskip 1 2>/dev/null; then
+-            "$IPT" -t mangle -I POSTROUTING 1 -o "$BR" -j FFESKIP --set-ffeskip 1
+-        fi
+-    else
+-        while "$IPT" -t mangle -C POSTROUTING -o "$BR" -j FFESKIP --set-ffeskip 1 2>/dev/null; do
+-            "$IPT" -t mangle -D POSTROUTING -o "$BR" -j FFESKIP --set-ffeskip 1 || break
++    hooks delete "$(all_filters)" || die 'failed to detach old filter hooks'
++    hooks insert "$(filters)" && hooks verify "$(filters)" || die 'filter activation failed'
++    hooks delete "$(holds)" || die 'quarantine cleanup incomplete'
++    healthy || die 'post-verification failed; pause deployment'
++    printf 'WAN2 filter and FFESKIP=%s verified\n' "$SKIP"
++}
++offline() {
++    topology || return 1
++    for iface in "$BR" "$PORT"; do
++        [ -d "$SYS/$iface" ] || continue
++        flags=$(cat "$SYS/$iface/flags") || return 1
++        valid_flags "$flags" || return 1
++        [ $((flags & 1)) -eq 0 ] || return 1
++        for af in -4 -6; do
++            addresses=$(ip "$af" addr show dev "$iface") || return 1
++            if printf '%s\n' "$addresses" | grep -Eq '^[[:space:]]+inet6? '; then return 1; fi
+         done
+-    fi
+-}
+-
+-apply_ipv6() {
+-    # Disable IPv6 on br_wan2 and nbif2 if sysctl nodes exist (WAN2 is IPv4-only; never touches nbif0/nbif1/br0)
+-    if [ -w "$PROC_DIR/sys/net/ipv6/conf/$BR/disable_ipv6" ]; then
+-        echo 1 > "$PROC_DIR/sys/net/ipv6/conf/$BR/disable_ipv6" || warn "Failed to set disable_ipv6 on $BR"
+-    fi
+-    if [ -w "$PROC_DIR/sys/net/ipv6/conf/$PORT/disable_ipv6" ]; then
+-        echo 1 > "$PROC_DIR/sys/net/ipv6/conf/$PORT/disable_ipv6" || warn "Failed to set disable_ipv6 on $PORT"
+-    fi
+-
+-    # Install defense-in-depth ip6tables chains even when IPv6 is disabled
+-    require_cmd "$IP6T"
+-
+-    guard_in6=0
+-    guard_fwd6=0
+-    if "$IP6T" -t filter -S "$CHAIN_IN6" >/dev/null 2>&1; then
+-        "$IP6T" -t filter -I INPUT 1 -i "$BR" -j DROP
+-        guard_in6=1
+-        "$IP6T" -t filter -F "$CHAIN_IN6"
+-    else
+-        "$IP6T" -t filter -N "$CHAIN_IN6"
+-    fi
+-
+-    "$IP6T" -t filter -A "$CHAIN_IN6" -i "$BR" -m state --state ESTABLISHED,RELATED -j ACCEPT
+-    "$IP6T" -t filter -A "$CHAIN_IN6" -i "$BR" -j DROP
+-
+-    ensure_top_jump "$IP6T" INPUT "$CHAIN_IN6"
+-    if [ "$guard_in6" -eq 1 ]; then
+-        "$IP6T" -t filter -D INPUT -i "$BR" -j DROP 2>/dev/null || :
+-    fi
+-
+-    if "$IP6T" -t filter -S "$CHAIN_FWD6" >/dev/null 2>&1; then
+-        "$IP6T" -t filter -I FORWARD 1 -i "$BR" -j DROP
+-        guard_fwd6=1
+-        "$IP6T" -t filter -F "$CHAIN_FWD6"
+-    else
+-        "$IP6T" -t filter -N "$CHAIN_FWD6"
+-    fi
+-
+-    "$IP6T" -t filter -A "$CHAIN_FWD6" -i "$BR" -m state --state ESTABLISHED,RELATED -j ACCEPT
+-    "$IP6T" -t filter -A "$CHAIN_FWD6" -i "$BR" -j DROP
+-
+-    ensure_top_jump "$IP6T" FORWARD "$CHAIN_FWD6"
+-    if [ "$guard_fwd6" -eq 1 ]; then
+-        "$IP6T" -t filter -D FORWARD -i "$BR" -j DROP 2>/dev/null || :
+-    fi
+-}
+-
+-check_chain_healthy() {
+-    tool="$1"
+-    parent="$2"
+-    chain="$3"
+-    "$tool" -t filter -C "$parent" -i "$BR" -j "$chain" 2>/dev/null || return 1
+-    last=$("$tool" -t filter -S "$chain" 2>/dev/null | tail -n 1 || :)
+-    [ "$last" = "-A $chain -i $BR -j DROP" ] || return 1
++    done
++    [ -r "$PROC/1/stat" ] || return 1
++    for task in "$PROC"/[0-9]*; do
++        [ -d "$task" ] || continue
++        IFS= read -r comm < "$task/comm" || { [ ! -d "$task" ] && continue; return 1; }
++        case "$comm" in udhcpc|busybox*) ;; *) continue ;; esac
++        args=$("$BB" tr '\000' '\n' < "$task/cmdline") || return 1
++        if printf '%s\n' "$args" | grep -Eq '^(br_wan2|-ibr_wan2|--interface=br_wan2)$'; then return 1; fi
++    done
+     return 0
+ }
+-
+-do_status() {
+-    ok=0
+-    printf '=== WAN2 Firewall Status (%s) ===\n' "$BR"
+-
+-    if check_chain_healthy "$IPT" INPUT "$CHAIN_IN"; then
+-        printf 'IPv4 INPUT   : PROTECTED (%s -> DROP)\n' "$CHAIN_IN"
+-    else
+-        printf 'IPv4 INPUT   : UNPROTECTED!\n'
+-        ok=1
+-    fi
+-
+-    if check_chain_healthy "$IPT" FORWARD "$CHAIN_FWD"; then
+-        printf 'IPv4 FORWARD : PROTECTED (%s -> DROP)\n' "$CHAIN_FWD"
+-    else
+-        printf 'IPv4 FORWARD : UNPROTECTED!\n'
+-        ok=1
+-    fi
+-
+-    if check_chain_healthy "$IP6T" INPUT "$CHAIN_IN6"; then
+-        printf 'IPv6 INPUT   : PROTECTED (%s -> DROP)\n' "$CHAIN_IN6"
+-    else
+-        printf 'IPv6 INPUT   : UNPROTECTED!\n'
+-        ok=1
+-    fi
+-
+-    if check_chain_healthy "$IP6T" FORWARD "$CHAIN_FWD6"; then
+-        printf 'IPv6 FORWARD : PROTECTED (%s -> DROP)\n' "$CHAIN_FWD6"
+-    else
+-        printf 'IPv6 FORWARD : UNPROTECTED!\n'
+-        ok=1
+-    fi
+-
+-    # Check if any rule sits above our WAN2 jump in IPv4 INPUT
+-    above=$("$IPT" -t filter -S INPUT 2>/dev/null | run_awk -v c="$CHAIN_IN" -v b="$BR" '
+-        /^-A INPUT / {
+-            if ($0 == "-A INPUT -i " b " -j " c) exit
+-            print "  [PRECEDING INPUT RULE] " $0
+-        }
+-    ')
+-    if [ -n "$above" ]; then
+-        printf '%s\n' "$above"
+-    fi
+-
+-    if [ -r "$PROC_DIR/sys/net/ipv6/conf/$BR/disable_ipv6" ]; then
+-        printf 'IPv6 sysctl (%s/disable_ipv6): %s\n' "$BR" "$(cat "$PROC_DIR/sys/net/ipv6/conf/$BR/disable_ipv6")"
+-    fi
+-
+-    printf -- '--- IPv4 %s ---\n' "$CHAIN_IN"
+-    "$IPT" -t filter -S "$CHAIN_IN" 2>/dev/null || printf '  (missing)\n'
+-    printf -- '--- IPv4 %s ---\n' "$CHAIN_FWD"
+-    "$IPT" -t filter -S "$CHAIN_FWD" 2>/dev/null || printf '  (missing)\n'
+-    printf -- '--- IPv6 %s ---\n' "$CHAIN_IN6"
+-    "$IP6T" -t filter -S "$CHAIN_IN6" 2>/dev/null || printf '  (missing)\n'
+-    printf -- '--- IPv6 %s ---\n' "$CHAIN_FWD6"
+-    "$IP6T" -t filter -S "$CHAIN_FWD6" 2>/dev/null || printf '  (missing)\n'
+-
+-    return "$ok"
+-}
+-
+-is_wan2_online() {
+-    # 1. Check if WAN2 DHCP client is running
+-    if [ -r "$PID_FILE" ]; then
+-        p=$(cat "$PID_FILE" 2>/dev/null || :)
+-        case "$p" in
+-            ''|*[!0-9]*) ;;
+-            *)
+-                if [ "$p" -gt 1 ] && kill -0 "$p" 2>/dev/null; then
+-                    return 0
+-                fi
+-                ;;
+-        esac
+-    fi
+-    # 2. Check if br_wan2 has any IPv4 address assigned
+-    if ip -4 addr show dev "$BR" 2>/dev/null | grep -q 'inet '; then
+-        return 0
+-    fi
+-    # 3. Check if br_wan2 link flags indicate UP (bit 0x1)
+-    if [ -r "$SYS_NET/$BR/flags" ]; then
+-        fl=$(cat "$SYS_NET/$BR/flags" 2>/dev/null || echo 0x0)
+-        case "$fl" in
+-            0x[0-9a-fA-F]*|[0-9]*) ;;
+-            *) fl=0 ;;
+-        esac
+-        # POSIX arithmetic on hex/decimal flags
+-        if [ $((fl & 1)) -ne 0 ]; then
+-            return 0
+-        fi
+-    fi
+-    return 1
+-}
+-
+-do_remove() {
+-    if is_wan2_online; then
+-        fail "Refusing to remove firewall while $BR is UP, has an IPv4 address, or DHCP client is running. Run '/tmp/wan2.sh disable --confirm-experimental' first."
+-    fi
+-    require_cmd "$IPT"
+-    require_cmd "$IP6T"
+-
+-    remove_all_jumps "$IPT" INPUT "$CHAIN_IN"
+-    remove_all_jumps "$IPT" FORWARD "$CHAIN_FWD"
+-    "$IPT" -t filter -F "$CHAIN_IN" 2>/dev/null || :
+-    "$IPT" -t filter -X "$CHAIN_IN" 2>/dev/null || :
+-    "$IPT" -t filter -F "$CHAIN_FWD" 2>/dev/null || :
+-    "$IPT" -t filter -X "$CHAIN_FWD" 2>/dev/null || :
+-
+-    while "$IPT" -t mangle -C POSTROUTING -o "$BR" -j FFESKIP --set-ffeskip 1 2>/dev/null; do
+-        "$IPT" -t mangle -D POSTROUTING -o "$BR" -j FFESKIP --set-ffeskip 1 || break
+-    done
+-
+-    remove_all_jumps "$IP6T" INPUT "$CHAIN_IN6"
+-    remove_all_jumps "$IP6T" FORWARD "$CHAIN_FWD6"
+-    "$IP6T" -t filter -F "$CHAIN_IN6" 2>/dev/null || :
+-    "$IP6T" -t filter -X "$CHAIN_IN6" 2>/dev/null || :
+-    "$IP6T" -t filter -F "$CHAIN_FWD6" 2>/dev/null || :
+-    "$IP6T" -t filter -X "$CHAIN_FWD6" 2>/dev/null || :
+-
+-    log "Removed WAN2 custom firewall chains (WAN2 verified offline)."
+-}
+-
+-cmd="${1:-}"
+-case "$cmd" in
+-    apply)
+-        acquire_lock
+-        apply_ipv4
+-        apply_ipv6
+-        # Post-verify before declaring success
+-        check_chain_healthy "$IPT" INPUT "$CHAIN_IN" || fail "Post-check failed: $CHAIN_IN"
+-        check_chain_healthy "$IPT" FORWARD "$CHAIN_FWD" || fail "Post-check failed: $CHAIN_FWD"
+-        check_chain_healthy "$IP6T" INPUT "$CHAIN_IN6" || fail "Post-check failed: $CHAIN_IN6"
+-        check_chain_healthy "$IP6T" FORWARD "$CHAIN_FWD6" || fail "Post-check failed: $CHAIN_FWD6"
+-        log "Applied WAN2 IPv4+IPv6 protection on $BR (FFESKIP=$ENABLE_FFESKIP, ICMP_PING=$ALLOW_ICMP_PING)."
+-        ;;
++case "${1:-}" in
+     status)
+-        do_status
+-        ;;
++        healthy || die 'policy, ownership, hook position or bridge topology differs'
++        printf 'WAN2 IPv4/IPv6 software policy verified; FFESKIP=%s\n' "$SKIP" ;;
++    apply) locks apply; apply ;;
+     remove)
+-        acquire_lock
+-        do_remove
+-        ;;
+-    *)
+-        printf 'Usage: %s {apply|status|remove}\n' "$0" >&2
+-        exit 2
+-        ;;
++        locks remove
++        offline || die 'WAN2 is online or its offline state is unproven'
++        references_ok || die 'foreign private-chain reference or unreadable table'
++        for rows in "$(all_filters)" "$(marks)" "$(holds)"; do
++            hooks delete "$rows" && hooks absent "$rows" || die 'detachment failed'
++        done
++        printf '%s\n' 'WAN2 hooks detached; immutable private chains retained for reuse' ;;
++    *) printf 'Usage: %s {status|apply|remove}\n' "$0" >&2; exit 2 ;;
+ esac
+--- archive/phase2-candidate/wan2.sh
++++ reviewed-scripts/wan2.sh
+@@ -1,555 +1,235 @@
+ #!/bin/sh
+-# NX1-T: Unified WAN2 Lifecycle Manager
+-# Deployed path: /tmp/wan2.sh
+-# Usage: /tmp/wan2.sh {start|stop|disable|restart|status|renew}
+-#
+-# Safety restrictions for this archived candidate:
+-# Preserve the project bridge and its membership.
+-# Confirm Bridge port before enabling nbif2.
+-# Apply WAN2 firewall rules before enabling the WAN2 interfaces or starting DHCP.
+-# Preserve global firewall rules, FFE and stock WAN1 network settings.
++# Reviewed NX1-T WAN2 candidate. Stage the complete release in a private /tmp directory.
++set -eu
++umask 077
++D=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
++BR=br_wan2
++PORT=nbif2
++MAIN=nbif1
++MAC=00:d0:d0:00:00:06
++BB=${WAN2_BB:-/tmp/busybox-arm-softfloat}
++OEM=${WAN2_OEM_BB:-/bin/busybox}
++SYS=${WAN2_SYS_NET:-/sys/class/net}
++PROC=${WAN2_PROC:-/proc}
++CFG=$PROC/net/wan_bridge/wb_config
++FDB=$PROC/net/wan_bridge/wb_fdb
++HOOK=$D/wan2-dhcp.sh
++FW=$D/wan2-firewall.sh
++PID=$D/udhcpc.pid
++OWNER=$D/client.owner
++LOG=$D/dhcp.log
++die() { printf 'WAN2: %s\n' "$*" >&2; exit 1; }
++[ "$D" != /tmp ] || die "install in a private release directory away from the legacy DHCP hook"
++[ "${WAN2_BR:-$BR}" = "$BR" ] && [ "${WAN2_PORT:-$PORT}" = "$PORT" ] &&
++    [ "${WAN2_TABLE:-102}" = 102 ] && [ "${WAN2_PREF:-19012}" = 19012 ] &&
++    [ "${WAN2_REQUIRE_FW:-1}" = 1 ] && [ "${WAN2_FFESKIP:-1}" = 1 ] ||
++    die "unsupported interface, routing or firewall setting"
++for f in "$PID" "$OWNER" "$LOG" "$D/lifecycle.lock" "$D/generation"; do
++    [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || die "untrusted runtime path $f"
++done
+ 
+-set -eu
+-
+-BB="${WAN2_BB:-/tmp/busybox-arm-softfloat}"
+-HOOK="${WAN2_HOOK:-/tmp/wan2-dhcp.sh}"
+-FW_SCRIPT="${WAN2_FW_SCRIPT:-/tmp/wan2-firewall.sh}"
+-PID="${WAN2_PID:-/tmp/wan2-udhcpc.pid}"
+-LOG="${WAN2_LOG:-/tmp/wan2-dhcp.log}"
+-STATE="${WAN2_STATE:-/tmp/wan2-lease.state}"
+-LOCKDIR="${WAN2_LOCK:-/tmp/wan2.lock}"
+-
+-BR="${WAN2_BR:-br_wan2}"
+-PORT="${WAN2_PORT:-nbif2}"
+-MAIN_WAN="${WAN2_MAIN_WAN:-nbif1}"
+-MAC="${WAN2_MAC:-00:d0:d0:00:00:06}"
+-TABLE="${WAN2_TABLE:-102}"
+-PREF="${WAN2_PREF:-19012}"
+-
+-SYS_NET="${WAN2_SYS_NET:-/sys/class/net}"
+-PROC_DIR="${WAN2_PROC:-/proc}"
+-CFG="${WAN2_CFG:-/proc/net/wan_bridge/wb_config}"
+-FDB="${WAN2_FDB:-/proc/net/wan_bridge/wb_fdb}"
+-SH_BIN="${WAN2_SH:-/bin/sh}"
+-
+-# Optional: set WAN2_REQUIRE_FW=0 ONLY for isolated private lab tests (default 1 = enforce firewall)
+-REQUIRE_FW="${WAN2_REQUIRE_FW:-1}"
+-
+-log()  { printf 'WAN2: %s\n' "$*"; }
+-warn() { printf 'WAN2 WARNING: %s\n' "$*" >&2; }
+-fail() { printf 'WAN2 ERROR: %s\n' "$*" >&2; exit 1; }
+-
+-is_uint() {
+-    case "$1" in
+-        ''|*[!0-9]*) return 1 ;;
+-        *) return 0 ;;
+-    esac
+-}
+-
+-to_lower() {
+-    printf '%s' "$1" | "$BB" tr 'A-Z' 'a-z'
+-}
+-
+-LOCK_HELD=0
+-cleanup_lock() {
+-    if [ "$LOCK_HELD" -eq 1 ]; then
+-        rm -f "$LOCKDIR/pid" 2>/dev/null || :
+-        rmdir "$LOCKDIR" 2>/dev/null || :
+-        LOCK_HELD=0
+-    fi
+-}
+-
+-acquire_lock() {
++firewall() { WAN2_PID="$PID" WAN2_FFESKIP=1 "$FW" "$@"; }
++hook() { interface="$BR" "$HOOK" "$@"; }
++ticks() {
++    # Field 22 in Linux /proc/PID/stat. Field 2 (comm) can contain spaces/parentheses.
++    "$BB" awk '{sub(/^.*\) /,""); if ($20 ~ /^[0-9]+$/) print $20; else exit 1}' "$PROC/$1/stat"
++}
++number() { case "$1" in ''|*[!0-9]*) return 1;; *) [ "$1" -gt 1 ];; esac; }
++argv() { "$BB" tr '\000' '\n' < "$PROC/$1/cmdline"; }
++client_argv() { printf '%s\n' "$BB" udhcpc -i "$BR" -f -v -O 121 -O 249 -p "$PID" -s "$HOOK"; }
++same_process() {
++    [ -r "$PROC/$1/stat" ] && [ "$(ticks "$1")" = "$2" ] &&
++        [ "$(readlink "$PROC/$1/exe")" = "$BB" ] && [ "$(argv "$1")" = "$(client_argv)" ]
++}
++# Check all WAN2 clients, even an old one that lost its PID file or used a different callback.
++# Do not signal a matching-looking orphan or adopt a pidfile as ownership.
++clients() {
++    client=; birth=
++    if [ -e "$OWNER" ]; then
++        IFS=' ' read -r client birth extra < "$OWNER" || die "incomplete client.owner"
++        number "$client" && number "$birth" && [ -z "$extra" ] || die "invalid client.owner"
++        if [ -d "$PROC/$client" ]; then
++            same_process "$client" "$birth" || die "client PID reused or executable/argv changed"
++            [ -f "$PID" ] && [ "$(cat "$PID")" = "$client" ] || die "PID file and process owner differ"
++        else
++            client=; birth=
++        fi
++    fi
++    if [ -f "$PID" ]; then
++        named=$(cat "$PID")
++        number "$named" || die "invalid DHCP PID"
++        [ ! -d "$PROC/$named" ] || [ "$named" = "$client" ] || die "live PID without owned identity"
++    fi
++    for e in "$PROC"/[0-9]*; do
++        [ -r "$e/comm" ] || continue
++        IFS= read -r comm < "$e/comm" || continue
++        case "$comm" in busybox*|*udhcpc*) ;; *) continue;; esac
++        p=${e##*/}
++        if ! lines=$(argv "$p" 2>/dev/null); then
++            [ ! -d "$e" ] && continue
++            die "cannot inspect client candidate $p"
++        fi
++        if printf '%s\n' "$lines" | "$BB" awk -v br="$BR" '
++            NR==1 {n=$0;sub(/^.*\//,"",n);client=(n=="udhcpc")}
++            NR==2 && $0=="udhcpc" {client=1}
++            $0==br || $0=="-i"br || $0=="--interface="br {wan=1}
++            END {exit !(client && wan)}'; then
++            [ "$p" = "$client" ] || die "unowned WAN2 DHCP client $p; complete old callback handover first"
++        fi
++    done
++}
++primary() {
++    mac=$(cat "$SYS/$MAIN/address") || return 1
++    "$BB" awk -v m="$mac" -v w="$MAIN" '
++        tolower($1)==tolower(m) && $3==w && $4==1 {ok=1} END{exit !ok}' "$FDB"
++}
++bridge_port() {
++    "$BB" awk -v p="$PORT" '/IF Name:/{n=$NF}
++        /IF Attr:/ && n==p {count++; ok=($(NF-1)=="Bridge" && $NF=="port")}
++        END {exit !(count==1 && ok)}' "$CFG"
++}
++topology() {
++    [ -d "$SYS/$MAIN" ] && [ -d "$SYS/$PORT" ] && primary || die "WAN1/FDB unavailable"
++    if [ -d "$SYS/$BR" ]; then
++        [ -d "$SYS/$BR/bridge" ] && [ "$(cat "$SYS/$BR/address")" = "$MAC" ] || die "bridge type or MAC mismatch"
++        for member in "$SYS/$BR/brif"/*; do
++            [ ! -e "$member" ] || [ "${member##*/}" = "$PORT" ] || die "foreign bridge member"
++        done
++    fi
++    if [ -e "$SYS/$PORT/master" ]; then
++        [ -d "$SYS/$BR/brif/$PORT" ] || die "secondary port has another master"
++    fi
++}
++safe_ipv6() {
++    for dev in "$BR" "$PORT"; do
++        v=$PROC/sys/net/ipv6/conf/$dev/disable_ipv6
++        [ -f "$v" ] || die "missing IPv6 control for $dev"
++        if [ "$(cat "$v")" != 1 ]; then printf '1\n' > "$v" || die "IPv6 disable failed on $dev"; fi
++        [ "$(cat "$v")" = 1 ] || die "IPv6 disable readback failed on $dev"
++    done
++}
++healthy() {
++    [ -n "$client" ] && same_process "$client" "$birth" && [ -d "$SYS/$BR/brif/$PORT" ] &&
++        bridge_port && primary && hook verify && firewall status
++}
++signal_client() {
++    same_process "$client" "$birth" || die "identity changed immediately before signal"
++    kill "-$1" "$client" || die "signal $1 not delivered"
++}
++wait_exit() {
+     i=0
+-    while ! mkdir "$LOCKDIR" 2>/dev/null; do
+-        if [ -r "$LOCKDIR/pid" ]; then
+-            lp=$(cat "$LOCKDIR/pid" 2>/dev/null || :)
+-            if ! is_uint "$lp" || [ "$lp" -le 1 ] || ! kill -0 "$lp" 2>/dev/null; then
+-                rm -rf "$LOCKDIR" 2>/dev/null || :
+-                continue
+-            fi
+-        fi
+-        i=$((i + 1))
+-        [ "$i" -lt 30 ] || fail "Timeout waiting for concurrent operation lock ($LOCKDIR)"
++    while [ -d "$PROC/$client" ] && [ "$(ticks "$client")" = "$birth" ]; do
++        i=$((i+1)); [ "$i" -le 6 ] || die "client did not exit; generation paused; inspect before proceeding"
+         sleep 1
+     done
+-    printf '%s\n' "$$" > "$LOCKDIR/pid"
+-    LOCK_HELD=1
+-    trap cleanup_lock EXIT INT TERM HUP
+-}
+-
+-check_prereqs() {
+-    [ -x "$BB" ] || fail "Missing executable BusyBox at $BB"
+-    [ -x "$HOOK" ] || fail "Missing executable DHCP hook at $HOOK"
+-    "$SH_BIN" -n "$HOOK" || fail "Syntax error in DHCP hook $HOOK"
+-    if [ "$REQUIRE_FW" = "1" ]; then
+-        [ -x "$FW_SCRIPT" ] || fail "Missing executable firewall script at $FW_SCRIPT"
+-        "$SH_BIN" -n "$FW_SCRIPT" || fail "Syntax error in firewall script $FW_SCRIPT"
+-    fi
+-    [ -d "$SYS_NET/$MAIN_WAN" ] || fail "Primary WAN interface $MAIN_WAN missing"
+-    [ -d "$SYS_NET/$PORT" ] || fail "Secondary WAN underlying port $PORT missing"
+-    [ -r "$CFG" ] && [ -r "$FDB" ] || fail "wan_bridge procfs unavailable ($CFG / $FDB)"
+-}
+-
+-get_main_mac() {
+-    cat "$SYS_NET/$MAIN_WAN/address"
+-}
+-
+-check_main_fdb() {
+-    main_mac=$(get_main_mac)
+-    "$BB" awk -v m="$main_mac" -v w="$MAIN_WAN" '
+-        tolower($1)==tolower(m) && $3==w && $4==1 { ok=1 }
+-        END { exit !ok }
+-    ' "$FDB"
+-}
+-
+-check_port_is_bridge() {
+-    "$BB" awk -v p="$PORT" '
+-        /IF Name:/ { n=$NF }
+-        /IF Attr:/ && n==p && $(NF-1)=="Bridge" && $NF=="port" { ok=1 }
+-        END { exit !ok }
+-    ' "$CFG"
+-}
+-
+-# Verify a PID belongs specifically to our WAN2 udhcpc instance via /proc/PID/cmdline.
+-is_wan2_udhcpc_pid() {
+-    p="$1"
+-    is_uint "$p" && [ "$p" -gt 1 ] || return 1
+-    kill -0 "$p" 2>/dev/null || return 1
+-    [ -r "$PROC_DIR/$p/cmdline" ] || return 1
+-    cmd=$("$BB" tr '\000' ' ' < "$PROC_DIR/$p/cmdline" 2>/dev/null || :)
+-    cmd=" $cmd "
+-    case "$cmd" in
+-        *udhcpc*" -i $BR "*" -s $HOOK "*) return 0 ;;
+-        *) return 1 ;;
+-    esac
+-}
+-
+-# Scan /proc for any matching WAN2 udhcpc process (catches orphans if PID file disappeared)
+-find_orphan_udhcpc_pids() {
+-    found=""
+-    for entry in "$PROC_DIR"/[0-9]*; do
+-        [ -r "$entry/cmdline" ] || continue
+-        ep="${entry##*/}"
+-        [ "$ep" = "$$" ] && continue
+-        if is_wan2_udhcpc_pid "$ep"; then
+-            found="$found $ep"
+-        fi
+-    done
+-    printf '%s\n' "${found# }"
+-}
+-
+-# Return states for inspect_pid_file:
+-#   echoes PID and returns 0 -> verified live WAN2 udhcpc
+-#   echoes "" and returns 1  -> no PID file or stale (dead) PID
+-#   returns 2                -> invalid PID file or PID belongs to unrelated process (FATAL)
+-inspect_pid_file() {
+-    [ -e "$PID" ] || return 1
+-    [ -f "$PID" ] && [ -r "$PID" ] || {
+-        warn "PID path $PID is not a readable regular file"
+-        return 2
+-    }
+-    p=""
+-    IFS= read -r p < "$PID" || :
+-    if ! is_uint "$p" || [ "$p" -le 1 ]; then
+-        warn "Invalid PID value '$p' in $PID"
+-        return 2
+-    fi
+-    if ! kill -0 "$p" 2>/dev/null; then
+-        # Process is dead -> stale PID file
+-        return 1
+-    fi
+-    if is_wan2_udhcpc_pid "$p"; then
+-        printf '%s\n' "$p"
+-        return 0
+-    fi
+-    warn "PID $p in $PID belongs to an unrelated process (PID reuse); refusing to touch it"
+-    return 2
+-}
+-
+-is_valid_ipv4() {
+-    ip_chk="$1"
+-    set -f
+-    old_ifs=$IFS
+-    IFS=.
+-    set -- $ip_chk
+-    IFS=$old_ifs
+-    set +f
+-    [ $# -eq 4 ] || return 1
+-    for oct in "$1" "$2" "$3" "$4"; do
+-        is_uint "$oct" || return 1
+-        case "$oct" in
+-            0?*) return 1 ;;
+-        esac
+-        [ "$oct" -ge 0 ] && [ "$oct" -le 255 ] || return 1
+-    done
+-    [ "$ip_chk" != "0.0.0.0" ] && [ "$ip_chk" != "255.255.255.255" ] || return 1
+-    return 0
+-}
+-
+-validate_state_file_if_present() {
+-    [ -e "$STATE" ] || return 0
+-    [ -f "$STATE" ] && [ -r "$STATE" ] || fail "State file $STATE is unreadable"
+-    line=""
+-    extra=""
+-    {
+-        IFS= read -r line || :
+-        IFS= read -r extra || :
+-    } < "$STATE"
+-    [ -n "$line" ] && [ -z "$extra" ] || fail "Corrupted state file $STATE (empty or multi-line)"
+-    set -f
+-    set -- $line
+-    set +f
+-    if [ $# -ne 2 ] && [ $# -ne 4 ]; then
+-        fail "Corrupted state file $STATE (unexpected field count $#)"
+-    fi
+-    st_ip="$1"
+-    st_gw="$2"
+-    st_tbl="${3:-}"
+-    st_pref="${4:-}"
+-    is_valid_ipv4 "$st_ip" || fail "Corrupted state file $STATE: invalid IP '$st_ip'"
+-    is_valid_ipv4 "$st_gw" || fail "Corrupted state file $STATE: invalid GW '$st_gw'"
+-    if [ $# -eq 4 ]; then
+-        is_uint "$st_tbl" && [ "$st_tbl" -ge 1 ] && [ "$st_tbl" -le 252 ] || \
+-            fail "Corrupted state file $STATE: invalid table '$st_tbl'"
+-        is_uint "$st_pref" && [ "$st_pref" -ge 10 ] && [ "$st_pref" -le 32760 ] || \
+-            fail "Corrupted state file $STATE: invalid pref '$st_pref'"
+-    fi
+-    return 0
+-}
+-
+-run_fw() {
+-    WAN2_BR="$BR" WAN2_PORT="$PORT" WAN2_BB="$BB" WAN2_PID="$PID" \
+-        WAN2_SYS_NET="$SYS_NET" WAN2_PROC="$PROC_DIR" "$FW_SCRIPT" "$@"
+-}
+-
+-verify_bridge_integrity() {
+-    [ -d "$SYS_NET/$BR" ] || return 1
+-    [ -d "$SYS_NET/$BR/bridge" ] || fail "$BR exists but is NOT a Linux bridge"
+-    cur_mac=$(to_lower "$(cat "$SYS_NET/$BR/address")")
+-    exp_mac=$(to_lower "$MAC")
+-    [ "$cur_mac" = "$exp_mac" ] || fail "Existing $BR MAC '$cur_mac' differs from expected '$exp_mac'"
+-    for member in "$SYS_NET/$BR/brif"/*; do
+-        [ -e "$member" ] || continue
+-        mname="${member##*/}"
+-        [ "$mname" = "$PORT" ] || fail "Unexpected member '$mname' attached to $BR (refusing to continue)"
+-    done
+-    return 0
+-}
+-
+-wait_pid_exit() {
+-    wpid="$1"
+-    max_sec="${2:-5}"
+-    cnt=0
+-    while kill -0 "$wpid" 2>/dev/null; do
+-        cnt=$((cnt + 1))
+-        if [ "$cnt" -gt "$max_sec" ]; then
+-            return 1
+-        fi
+-        sleep 1
+-    done
+-    return 0
+-}
+-
+-do_stop() {
+-    [ -x "$BB" ] || fail "Missing executable BusyBox at $BB"
+-    [ -x "$HOOK" ] || fail "Missing executable DHCP hook at $HOOK"
+-    validate_state_file_if_present
+-
+-    stopped_any=0
+-    rc=0
+-    live_pid=$(inspect_pid_file) || rc=$?
+-    if [ "$rc" -eq 2 ]; then
+-        fail "Refusing to stop due to invalid or foreign PID in $PID; inspect manually"
+-    elif [ "$rc" -eq 0 ] && [ -n "$live_pid" ]; then
+-        log "Stopping WAN2 udhcpc (PID $live_pid)..."
+-        kill -TERM "$live_pid" 2>/dev/null || :
+-        if ! wait_pid_exit "$live_pid" 5; then
+-            # Re-verify identity before SIGKILL
+-            if is_wan2_udhcpc_pid "$live_pid"; then
+-                warn "PID $live_pid did not exit on SIGTERM; sending SIGKILL"
+-                kill -KILL "$live_pid" 2>/dev/null || :
+-                wait_pid_exit "$live_pid" 3 || fail "Failed to terminate PID $live_pid"
+-            fi
+-        fi
+-        stopped_any=1
+-    fi
+-    rm -f "$PID"
+-
+-    # Also stop any orphan WAN2 udhcpc process not recorded in PID file
+-    orphans=$(find_orphan_udhcpc_pids)
+-    for op in $orphans; do
+-        log "Stopping orphan WAN2 udhcpc (PID $op)..."
+-        kill -TERM "$op" 2>/dev/null || :
+-        if ! wait_pid_exit "$op" 5; then
+-            if is_wan2_udhcpc_pid "$op"; then
+-                kill -KILL "$op" 2>/dev/null || :
+-                wait_pid_exit "$op" 3 || fail "Failed to terminate orphan PID $op"
+-            fi
+-        fi
+-        stopped_any=1
+-    done
+-
+-    # Now that udhcpc is guaranteed exited (no callback race), clean L3 IP/routes/rule.
+-    # Bridge br_wan2 and port nbif2 are intentionally preserved (never delbr/delif).
+-    WAN2_BR="$BR" WAN2_TABLE="$TABLE" WAN2_PREF="$PREF" WAN2_STATE="$STATE" WAN2_BB="$BB" \
+-        interface="$BR" "$HOOK" deconfig
+-
+-    if [ "$stopped_any" -eq 1 ]; then
+-        log "WAN2 stopped (DHCP terminated, L3 cleared; bridge $BR retained)."
+-    else
+-        log "WAN2 was not running (L3 cleanup ensured; bridge $BR retained)."
+-    fi
+-}
+-
+-do_start() {
+-    check_prereqs
+-    validate_state_file_if_present
+-    check_main_fdb || fail "Original WAN ($MAIN_WAN) FDB entry missing; aborting with no changes"
+-
+-    # Check existing PID file and orphan udhcpc instances
+-    rc=0
+-    live_pid=$(inspect_pid_file) || rc=$?
+-    if [ "$rc" -eq 2 ]; then
+-        fail "Refusing to start due to invalid or foreign PID in $PID"
+-    elif [ "$rc" -eq 0 ] && [ -n "$live_pid" ]; then
+-        verify_bridge_integrity || fail "Existing udhcpc (PID $live_pid) but $BR is missing/invalid"
+-        [ -d "$SYS_NET/$BR/brif/$PORT" ] && check_port_is_bridge || \
+-            fail "Existing udhcpc (PID $live_pid) but $PORT is not reported as Bridge port"
+-        if [ "$REQUIRE_FW" = "1" ]; then
+-            run_fw apply || fail "Firewall verification failed on already-running WAN2"
+-        fi
+-        log "WAN2 already running (PID $live_pid); firewall verified, no duplicate started."
+-        return 0
+-    fi
+-    # Clean stale PID file
+-    rm -f "$PID"
+-
+-    orphans=$(find_orphan_udhcpc_pids)
+-    if [ -n "$orphans" ]; then
+-        fail "Found running orphan WAN2 udhcpc PID(s): $orphans (missing $PID). Run '$0 stop' first."
+-    fi
+-
+-    # Ensure port does not belong to another bridge (e.g. br0)
+-    if [ -e "$SYS_NET/$PORT/master" ] && [ ! -d "$SYS_NET/$BR/brif/$PORT" ]; then
+-        fail "$PORT already belongs to another master bridge"
+-    fi
+-
+-    # Step 1: Apply firewall rules BEFORE bringing interfaces UP or starting DHCP!
+-    if [ "$REQUIRE_FW" = "1" ]; then
+-        run_fw apply || \
+-            fail "Firewall apply failed; refusing to enable WAN2"
+-    else
+-        warn "WAN2_REQUIRE_FW=0 set; skipping firewall enforcement (lab mode only!)"
+-    fi
+-
+-    # Step 2: Create or reuse br_wan2 (created once per boot, never deleted)
+-    if [ -d "$SYS_NET/$BR" ]; then
+-        verify_bridge_integrity
+-    else
+-        # Keep nbif2 DOWN until attached to bridge and confirmed Bridge port
++}
++stop() {
++    clients
++    hook pause
++    if [ -n "$client" ]; then signal_client TERM; wait_exit; fi
++    clients
++    [ -z "$client" ] || die "client still active"
++    hook cleanup
++    rm -f "$OWNER" "$PID"
++    printf 'WAN2 client stopped; bridge and firewall retained\n'
++}
++start() {
++    [ -x "$BB" ] && [ -x "$FW" ] && [ -x "$HOOK" ] || die "missing private release dependency"
++    /bin/sh -n "$FW" && /bin/sh -n "$HOOK" || die "invalid script"
++    clients
++    topology
++    if [ -n "$client" ]; then
++        healthy || die "existing client is degraded; inspect before changing anything"
++        printf 'WAN2 already verified, PID %s\n' "$client"; return
++    fi
++    [ ! -e "$D/generation" ] || die "previous generation is unresolved; inspect then stop"
++    hook preflight
++    firewall apply && firewall status || die "firewall/FFESKIP verification failed"
++    if [ ! -d "$SYS/$BR" ]; then
+         ip link set dev "$PORT" down
+         brctl addbr "$BR"
+         ip link set dev "$BR" address "$MAC"
+     fi
+-
+-    # Disable IPv6 on br_wan2/nbif2 while still DOWN (defense in depth)
+-    if [ -w "$PROC_DIR/sys/net/ipv6/conf/$BR/disable_ipv6" ]; then
+-        echo 1 > "$PROC_DIR/sys/net/ipv6/conf/$BR/disable_ipv6" 2>/dev/null || :
+-    fi
+-    if [ -w "$PROC_DIR/sys/net/ipv6/conf/$PORT/disable_ipv6" ]; then
+-        echo 1 > "$PROC_DIR/sys/net/ipv6/conf/$PORT/disable_ipv6" 2>/dev/null || :
+-    fi
+-
+-    # Step 3: Attach nbif2 if not yet attached
+-    if [ ! -d "$SYS_NET/$BR/brif/$PORT" ]; then
++    safe_ipv6
++    if [ ! -d "$SYS/$BR/brif/$PORT" ]; then
+         ip link set dev "$PORT" down
+         brctl addif "$BR" "$PORT"
+     fi
+-
+-    # Step 4: Mandatory vendor Bridge-port & MAC checks BEFORE bringing nbif2 UP
+-    check_port_is_bridge || fail "Vendor wan_bridge did not report $PORT as Bridge port; NOT bringing $PORT UP"
+-    cur_mac=$(to_lower "$(cat "$SYS_NET/$BR/address")")
+-    exp_mac=$(to_lower "$MAC")
+-    [ "$cur_mac" = "$exp_mac" ] || fail "$BR MAC changed unexpectedly ($cur_mac != $exp_mac); NOT enabling $PORT"
+-
+-    # Step 5: Bring nbif2 UP, then br_wan2 UP; verify WAN1 FDB intact at every step.
+-# Preserve the project bridge and avoid device-specific unsafe diagnostics.
++    topology
++    [ -d "$SYS/$BR/brif/$PORT" ] && bridge_port || die "vendor Bridge port not established"
++    firewall status || die "filter changed during setup"
+     ip link set dev "$PORT" up
+-    if ! check_main_fdb; then
+-        # Safe rollback: stop bringing br_wan2 up; only down port without delif/delbr
+-        ip link set dev "$PORT" down 2>/dev/null || :
+-        fail "Primary WAN ($MAIN_WAN) FDB changed after enabling $PORT; aborted safely without deleting bridge"
+-    fi
+-
++    primary || die "primary FDB changed following port activation; stop all further changes"
+     ip link set dev "$BR" up
+-    if ! check_main_fdb; then
+-        # Top-down order: br_wan2 down first, then nbif2 down; NEVER delif/delbr
+-        ip link set dev "$BR" down 2>/dev/null || :
+-        ip link set dev "$PORT" down 2>/dev/null || :
+-        fail "Primary WAN ($MAIN_WAN) FDB changed after enabling $BR; disabled WAN2 without deleting bridge"
+-    fi
+-
+-    # Step 6: Launch detached BusyBox udhcpc with WAN2 table/pref exported
+-    (
+-        trap '' HUP
+-        export WAN2_BR="$BR" WAN2_TABLE="$TABLE" WAN2_PREF="$PREF" WAN2_STATE="$STATE" WAN2_BB="$BB"
+-        exec "$BB" udhcpc -i "$BR" -f -v -p "$PID" -s "$HOOK"
+-    ) </dev/null >>"$LOG" 2>&1 &
+-    child_pid=$!
+-
+-    # Brief confirmation that udhcpc stayed alive and wrote PID
+-    sleep 1
+-    if ! kill -0 "$child_pid" 2>/dev/null; then
+-        fail "udhcpc exited immediately after launch; check $LOG"
+-    fi
+-    if [ ! -s "$PID" ]; then
+-        sleep 1
+-        if ! kill -0 "$child_pid" 2>/dev/null; then
+-            fail "udhcpc exited immediately after launch; check $LOG"
+-        fi
+-    fi
+-    log "WAN2 started (DHCP PID $child_pid, table $TABLE, pref $PREF); check $LOG for lease"
+-}
+-
+-do_disable() {
+-    # Marked experimental until step-by-step on-device validation of br_wan2 down -> nbif2 down completes.
+-    if [ "${1:-}" != "--confirm-experimental" ] && [ "${WAN2_ALLOW_DISABLE:-0}" != "1" ]; then
+-        warn "'disable' (br_wan2 down -> nbif2 down) is EXPERIMENTAL until single-step on-device verification completes."
+-        warn "Run '$0 stop' for zero-risk L3 stop, or '$0 disable --confirm-experimental' to bring L2 interfaces DOWN."
+-        warn "NOTE: Bridge object and port binding are always preserved safely."
+-        exit 2
+-    fi
+-
+-    do_stop
+-
+-    # Top-down L2 shutdown: br_wan2 down first, then nbif2 down.
+-    # NEVER delif, NEVER delbr, NEVER flush global FFE!
+-    if [ -d "$SYS_NET/$BR" ]; then
+-        log "[EXPERIMENTAL] Bringing $BR DOWN (keeping bridge object to avoid kernel bridge-delete bug)..."
+-        ip link set dev "$BR" down
+-    fi
+-    if [ -d "$SYS_NET/$PORT" ]; then
+-        log "[EXPERIMENTAL] Bringing $PORT DOWN (keeping Bridge port binding)..."
+-        ip link set dev "$PORT" down
+-    fi
+-    log "WAN2 disabled (L2 DOWN, bridge $BR retained safely)."
+-}
+-
+-do_renew() {
+-    [ -x "$BB" ] || fail "Missing executable BusyBox at $BB"
+-    rc=0
+-    live_pid=$(inspect_pid_file) || rc=$?
+-    if [ "$rc" -ne 0 ] || [ -z "$live_pid" ]; then
+-        fail "No verified running WAN2 udhcpc found (rc=$rc)"
+-    fi
+-    kill -USR1 "$live_pid" || fail "Failed to send SIGUSR1 to PID $live_pid"
+-    log "Sent SIGUSR1 renew request to verified WAN2 udhcpc (PID $live_pid)."
+-}
+-
+-do_status() {
+-    printf '=== NX1-T WAN2 Status ===\n'
+-    printf 'Interfaces (%s, %s, %s):\n' "$MAIN_WAN" "$PORT" "$BR"
+-    for dev in "$MAIN_WAN" "$PORT" "$BR"; do
+-        if [ -d "$SYS_NET/$dev" ]; then
+-            mac=$(cat "$SYS_NET/$dev/address" 2>/dev/null || echo "?")
+-            oper=$(cat "$SYS_NET/$dev/operstate" 2>/dev/null || echo "?")
+-            flags=$(cat "$SYS_NET/$dev/flags" 2>/dev/null || echo "?")
+-            printf '  %-8s mac=%s oper=%s flags=%s\n' "$dev" "$mac" "$oper" "$flags"
+-        else
+-            printf '  %-8s (not present)\n' "$dev"
+-        fi
+-    done
+-
+-    printf 'Addresses (%s):\n' "$BR"
+-    if [ -d "$SYS_NET/$BR" ]; then
+-        ip -4 addr show dev "$BR" 2>/dev/null || :
+-        ip -6 addr show dev "$BR" 2>/dev/null || :
+-    else
+-        printf '  (bridge not created)\n'
+-    fi
+-
+-    printf 'Lease State (%s):\n' "$STATE"
+-    if [ -r "$STATE" ]; then
+-        cat "$STATE"
+-    else
+-        printf '  (none)\n'
+-    fi
+-
+-    printf 'DHCP Client (%s):\n' "$PID"
+-    rc=0
+-    live_pid=$(inspect_pid_file) || rc=$?
+-    if [ "$rc" -eq 0 ] && [ -n "$live_pid" ]; then
+-        cmd=$("$BB" tr '\000' ' ' < "$PROC_DIR/$live_pid/cmdline" 2>/dev/null || :)
+-        printf '  RUNNING PID=%s cmd=%s\n' "$live_pid" "$cmd"
+-    elif [ "$rc" -eq 2 ]; then
+-        printf '  WARNING: Invalid or foreign PID file!\n'
+-    else
+-        printf '  STOPPED\n'
+-    fi
+-
+-    printf 'Policy Rules (WAN2 / stock):\n'
+-    ip rule show 2>/dev/null || :
+-
+-    printf 'Route Table %s:\n' "$TABLE"
+-    ip route show table "$TABLE" 2>/dev/null || :
+-
+-    printf 'wan_bridge Port Attr (%s):\n' "$PORT"
+-    if [ -r "$CFG" ] && [ -x "$BB" ]; then
+-        if check_port_is_bridge; then
+-            printf '  %s = Bridge port\n' "$PORT"
+-        else
+-            printf '  %s = NOT Bridge port (Route port or unknown)\n' "$PORT"
+-        fi
+-    fi
+-
+-    printf 'wan_bridge FDB (%s):\n' "$FDB"
+-    [ -r "$FDB" ] && cat "$FDB" || printf '  (unavailable)\n'
+-
+-    printf 'Firewall:\n'
+-    if [ -x "$FW_SCRIPT" ]; then
+-        run_fw status || true
+-    else
+-        printf '  (script %s not installed)\n' "$FW_SCRIPT"
+-    fi
+-
+-    printf 'Recent DHCP Log (%s):\n' "$LOG"
+-    if [ -r "$LOG" ]; then
+-        tail -n 15 "$LOG"
+-    else
+-        printf '  (no log)\n'
+-    fi
+-}
+-
+-cmd="${1:-}"
+-shift || :
++    primary || die "primary FDB changed following bridge activation; stop all further changes"
++    rm -f "$OWNER" "$PID"
++    WAN2_GENERATION=$(cat "$PROC/sys/kernel/random/uuid") || die "cannot generate callback identity"
++    [ -n "$WAN2_GENERATION" ] || die "empty callback identity"
++    export WAN2_GENERATION
++    hook activate
++    # The launcher records its own PID/start time before exec and does not inherit our lock.
++    (trap '' HUP; exec "$D/wan2.sh" _launch) 8>&- </dev/null >>"$LOG" 2>&1 &
++    child=$!
++    i=0
++    while [ "$i" -lt 15 ]; do
++        if [ -s "$OWNER" ] && [ -s "$PID" ] && [ -f "$D/lease.state" ]; then
++            clients
++            [ "$client" = "$child" ] && healthy && { printf 'WAN2 verified PID %s\n' "$client"; return; }
++        fi
++        kill -0 "$child" 2>/dev/null || break
++        i=$((i+1)); sleep 1
++    done
++    # Fence callbacks before stopping a known child. A partial/unknown transaction
++    # stays on disk until reconciled. Never signal a PID on a stale file alone.
++    hook pause
++    if [ -s "$OWNER" ]; then
++        IFS=' ' read -r client birth extra < "$OWNER" || die "launch outcome unknown"
++        if [ "$client" = "$child" ] && same_process "$client" "$birth"; then signal_client TERM; wait_exit; fi
++    fi
++    [ ! -d "$PROC/$child" ] || die "failed launch with unresolved process; inspect owner and log"
++    hook cleanup
++    rm -f "$OWNER" "$PID"
++    die "lease not verified before launch deadline"
++}
++cmd=${1:-}
++if [ "$cmd" = _launch ]; then
++    [ -n "${WAN2_GENERATION:-}" ] && [ "$(cat "$D/generation")" = "$WAN2_GENERATION" ] ||
++        die "launcher has no matching generation"
++    birth=$(ticks "$$") && number "$birth" || die "cannot record process start time"
++    (set -C; printf '%s %s\n' "$$" "$birth" > "$OWNER") || die "client.owner exists"
++    exec "$BB" udhcpc -i "$BR" -f -v -O 121 -O 249 -p "$PID" -s "$HOOK"
++fi
++if [ "$cmd" = status ]; then
++    clients; topology
++    healthy || die "no fully verified WAN2 lease/process/firewall"
++    printf 'WAN2 ready PID %s\n' "$client"; cat "$D/lease.state"; exit
++fi
+ case "$cmd" in
+-    start)
+-        acquire_lock
+-        do_start
+-        ;;
+-    stop)
+-        acquire_lock
+-        do_stop
++    start|stop|restart|renew) ;;
++    disable) [ "${2:-}" = --confirm-experimental ] || die "explicit experimental L2 confirmation required" ;;
++    *) die "usage: $0 start|stop|restart|status|renew|disable --confirm-experimental" ;;
++esac
++exec 8>>"$D/lifecycle.lock"
++"$OEM" flock -n 8 || die "another lifecycle operation holds the device lock"
++trap 'exit 129' HUP
++trap 'exit 130' INT
++trap 'exit 143' TERM
++case "$cmd" in
++    start) start ;;
++    stop) stop ;;
++    restart) stop; start ;;
++    renew)
++        clients; topology; healthy || die "renew needs an independently verified active lease"
++        signal_client USR1
++        printf 'Renew requested; check the subsequent DHCP result\n'
+         ;;
+     disable)
+-        acquire_lock
+-        do_disable "${1:-}"
+-        ;;
+-    restart)
+-        acquire_lock
+-        do_stop
+-        do_start
+-        ;;
+-    status)
+-        do_status
+-        ;;
+-    renew)
+-        acquire_lock
+-        do_renew
+-        ;;
+-    *)
+-        printf 'Usage: %s {start|stop|disable|restart|status|renew}\n' "$0" >&2
+-        exit 2
++        topology; bridge_port || die "cannot verify port ownership"
++        stop
++        topology; [ -d "$SYS/$BR/brif/$PORT" ] && bridge_port || die "unexpected topology"
++        ip link set dev "$BR" down
++        primary || die "WAN1 FDB changed; stop and inspect"
++        ip link set dev "$PORT" down
++        primary || die "WAN1 FDB changed; stop and inspect"
+         ;;
+ esac
