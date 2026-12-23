@@ -1,5 +1,12 @@
 # 磊科 NX1-T 单物理上行改造双 WAN
 
+## IPv6 与 Tailscale 联调
+
+- [模块一 · NX1-T 前缀委派与定向 RA](modules/nx1t-ipv6/README.md)
+- [模块二 · rzagent Windows 端点修复及操作单](modules/rzagent-ipv6/README.md)
+
+两台 Windows 客户端已实测同时通过公网 IPv6 直连。自动续租、重新编号和冷启动仍待验收。
+
 这份指南面向有一台磊科 Netcore NX1-T、希望复用同一根上行网线建立两条逻辑 WAN 的操作者。保留原厂 WAN1 DHCP、LAN 和 Wi-Fi。用第二个 MAC 通过 `nbif2` 和 `br_wan2` 独立申请 DHCP，再用 Table 102 为 WAN2 分流。部署在原厂固件的运行环境中。
 
 ## 先确认设备和上游
