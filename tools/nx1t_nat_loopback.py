@@ -1,4 +1,4 @@
-"""RAM-only NAT Loopback (Hairpin NAT) manager for NX1-T.
+"""RAM-only NAT Loopback (Hairpin NAT) manager & power-outage recovery for NX1-T.
 
 Mirrors existing OEM `portmapp` DNAT rules from `nbif1` onto `br0` using
 dedicated `NAT_LOOPBACK_PRE` / `NAT_LOOPBACK_POST` chains in the `nat` table.
@@ -12,8 +12,8 @@ import json
 import re
 import sys
 
-from checkpoint import capture, prechange
-from router_session import Credentials, Journal, ROOT, Session
+from checkpoint import capture, prechange, resume_state
+from router_session import ControlError, Credentials, Journal, ROOT, Session
 from router_transfer import device_write_lock
 
 PRE_CHAIN = "NAT_LOOPBACK_PRE"
@@ -53,6 +53,30 @@ def parse_lan_cidr(ip4_text):
                 net = ip_int & mask
                 return f"{(net>>24)&255}.{(net>>16)&255}.{(net>>8)&255}.{net&255}/{prefix}"
     raise RuntimeError("Could not determine br0 LAN CIDR")
+
+
+def expected_chain_rules(rules, lan_cidr):
+    pre = [
+        f"-A {PRE_CHAIN} -d {r['wan_ip']}/32 -i br0 -p {r['proto']} -m {r['proto']} "
+        f"--dport {r['dport']} -j DNAT --to-destination {r['dst_ip']}:{r['dst_port']}"
+        for r in rules
+    ]
+    post = [
+        f"-A {POST_CHAIN} -s {lan_cidr} -d {r['dst_ip']}/32 -o br0 -p {r['proto']} "
+        f"-m {r['proto']} --dport {r['dst_port']} -j MASQUERADE"
+        for r in rules
+    ]
+    return pre, post
+
+
+def loopback_matches(nat_rules_text, rules, lan_cidr):
+    lines = [line.strip() for line in nat_rules_text.splitlines() if line.strip()]
+    has_pre_jump = f"-A PREROUTING -j {PRE_CHAIN}" in lines
+    has_post_jump = f"-A POSTROUTING -j {POST_CHAIN}" in lines
+    actual_pre = [l for l in lines if l.startswith(f"-A {PRE_CHAIN} ")]
+    actual_post = [l for l in lines if l.startswith(f"-A {POST_CHAIN} ")]
+    exp_pre, exp_post = expected_chain_rules(rules, lan_cidr)
+    return has_pre_jump and has_post_jump and actual_pre == exp_pre and actual_post == exp_post
 
 
 def build_rollback_cmd():
@@ -101,6 +125,7 @@ async def run_action(action, timeout):
         nat = (await reader._operation("iptables -t nat -S", effect="read")).require().output
         lan_cidr = parse_lan_cidr(ip4)
         rules = parse_portmapp_rules(nat)
+        matched = bool(rules) and loopback_matches(nat, rules, lan_cidr)
 
         if action == "status":
             pre = (await reader._operation(f"iptables -t nat -S {PRE_CHAIN} 2>/dev/null || true", effect="read")).output
@@ -108,11 +133,32 @@ async def run_action(action, timeout):
             print(json.dumps({
                 "journal": str(journal.path),
                 "lan_cidr": lan_cidr,
+                "healthy": matched,
                 "oem_portmapp_rules": rules,
                 "pre_chain": pre.strip().splitlines(),
                 "post_chain": post.strip().splitlines(),
             }, indent=2))
             return 0
+
+        if action == "recover":
+            if not rules:
+                print(json.dumps({
+                    "action": "recover",
+                    "state": "no_oem_portmapp_rules",
+                    "ok": True,
+                    "journal": str(journal.path),
+                }, indent=2))
+                return 0
+            if matched:
+                print(json.dumps({
+                    "action": "recover",
+                    "state": "already_healthy",
+                    "ok": True,
+                    "journal": str(journal.path),
+                    "lan_cidr": lan_cidr,
+                    "mirrored_rules": rules,
+                }, indent=2))
+                return 0
 
         rollback_desc = (
             f"Remove {PRE_CHAIN} and {POST_CHAIN} jumps from nat PREROUTING/POSTROUTING, "
@@ -120,17 +166,28 @@ async def run_action(action, timeout):
         )
 
         with device_write_lock(ROOT / "logs"):
-            if action == "apply":
+            if resume_state()["block_write"]:
+                raise ControlError("Unresolved operations or damaged local evidence; examine routerctl.py resume.")
+
+            if action in ("apply", "recover"):
                 if not rules:
                     raise RuntimeError("No OEM portmapp DNAT rules found on nbif1")
-                plan = f"Install RAM-only NAT loopback chains ({PRE_CHAIN}/{POST_CHAIN}) mirroring {len(rules)} OEM portmapp rules onto br0"
+                stage = "post-recover" if action == "recover" else "post-apply"
+                plan = (
+                    f"{'Recover' if action == 'recover' else 'Install'} RAM-only NAT loopback chains "
+                    f"({PRE_CHAIN}/{POST_CHAIN}) mirroring {len(rules)} live OEM portmapp rules onto br0"
+                )
                 async with prechange(writer, "WAN1-nat-loopback", plan, rollback_desc) as pre_doc:
                     (await writer._operation(build_apply_cmd(rules, lan_cidr), effect="write")).require()
+                    nat_after = (await reader._operation("iptables -t nat -S", effect="read")).require().output
+                    if not loopback_matches(nat_after, rules, lan_cidr):
+                        raise RuntimeError("NAT loopback readback did not match expected rules")
                     pre_out = (await reader._operation(f"iptables -t nat -S {PRE_CHAIN}", effect="read")).require().output
                     post_out = (await reader._operation(f"iptables -t nat -S {POST_CHAIN}", effect="read")).require().output
-                    post_doc = await capture(reader, "WAN1-nat-loopback", "post-apply", "Read only", rollback_desc)
+                    post_doc = await capture(reader, "WAN1-nat-loopback", stage, "Read only", rollback_desc)
                 print(json.dumps({
-                    "action": "apply",
+                    "action": action,
+                    "state": "restored" if action == "recover" else "applied",
                     "ok": True,
                     "journal": str(journal.path),
                     "pre_checkpoint": pre_doc["id"],
@@ -169,7 +226,7 @@ async def run_action(action, timeout):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("status", "apply", "rollback"))
+    p.add_argument("action", choices=("status", "apply", "recover", "rollback"))
     p.add_argument("--timeout", type=float, default=20.0)
     args = p.parse_args()
     sys.exit(asyncio.run(run_action(args.action, args.timeout)))

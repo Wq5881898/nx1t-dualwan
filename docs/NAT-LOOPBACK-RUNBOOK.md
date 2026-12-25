@@ -22,18 +22,31 @@ Because `portmapp` does not match `-i br0` and `wansrcnat` does not masquerade `
 
 Every write uses the repository's shared write lock (`device_write_lock`), append-only journal, and durable pre/post checkpoints.
 
-## Usage
+## Usage & Power-Outage Recovery
 
 ```powershell
 # Inspect current OEM portmapp rules and loopback chain state (read-only)
 .venv\Scripts\python.exe tools\nx1t_nat_loopback.py status
 
-# Apply RAM-only NAT loopback mirroring all active OEM portmapp rules
+# Idempotent power-outage / DHCP-renew recovery (recommended after reboot or WAN1 IP change):
+# - Checks routerctl resume state first (refuses to write if block_write=True)
+# - Exits with state="already_healthy" (zero writes) if chains already match live nbif1/portmapp
+# - Automatically rebuilds NAT_LOOPBACK_PRE/POST with pre/post checkpoints if missing or stale
+.venv\Scripts\python.exe tools\nx1t_nat_loopback.py recover
+
+# Force re-apply RAM-only NAT loopback mirroring all active OEM portmapp rules
 .venv\Scripts\python.exe tools\nx1t_nat_loopback.py apply
 
 # Cleanly remove both chains and verify removal
 .venv\Scripts\python.exe tools\nx1t_nat_loopback.py rollback
 ```
+
+## Power-Outage Recovery Order
+
+Follow [RECOVERY.md](RECOVERY.md):
+1. Restore WAN1 ingress protection and confirm WAN1 DHCPv4 + OEM `portmapp` rules are active.
+2. Run `.venv\Scripts\python.exe tools\nx1t_nat_loopback.py recover` to restore `NAT_LOOPBACK_PRE` / `NAT_LOOPBACK_POST` from the **current** `nbif1` lease (never replaying a stale historical WAN IP).
+3. Verify HTTPS/HTTP access to the port-forwarded service from a LAN client via its public domain.
 
 ## Notes & Operational Boundaries
 
