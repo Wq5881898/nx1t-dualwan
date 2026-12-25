@@ -28,6 +28,14 @@
 .\.venv\Scripts\python.exe tools/nx1t_nat_loopback.py recover
 ```
 
+## WAN1 常驻内存态 IPv6（DHCPv6-PD + 定向 RA + 入站防护）
+
+若现场需要为指定 LAN 主机持续提供公网 IPv6 出站与直连（不启用原厂 IPv6、不写 Flash），在 WAN1 就绪后执行幂等恢复命令启动路由器侧 24/7 内存态守护进程（`odhcp6c` 自动续租/换前缀 + `NXV6_GUARD` 入站防护先于路由/RA 生效 + 定向 `radvd`；详细说明见 [IPv6 常驻守护与恢复手册](IPV6-DAEMON-RUNBOOK.md)）：
+
+```powershell
+.\.venv\Scripts\python.exe tools/nx1t_ipv6_daemon.py recover
+```
+
 ## 选择 WAN2 恢复版本
 
 - **旧版 Table 12。** `recover --apply` 仅用于经验收的 `nx1t-routed-baseline-v1` 路由私网，且需要当前 boot、完整现场对照、实际计划摘要和单次授权。从[官方包或本机备份](DEPLOYMENT.md#2-准备本机文件)取 `busybox-arm-softfloat` 并核对 [SHA256SUMS](../recovery/releases/nx1t-routed-baseline-v1/SHA256SUMS)。旧版没有公网 WAN2 独立防火墙支持。
