@@ -11,13 +11,13 @@ On stock NX1-T firmware, Web UI port-forwarding rules are emitted into `iptables
 
 Because `portmapp` does not match `-i br0` and `wansrcnat` does not masquerade `br0 -> br0` hairpin traffic, LAN clients accessing `<WAN1_IPV4>:<PORT>` (or a public domain resolving to `<WAN1_IPV4>`) time out even though external clients succeed.
 
-## Solution (RAM-Only, Allowlisted, Atomic Rollback)
+## Solution (RAM-Only, Allowlisted, Staged Swap with Backup-Chain Rollback)
 
 `tools/nx1t_nat_loopback.py` dynamically inspects the router's live `br0` LAN CIDR (`<LAN_CIDR>`) and active OEM `portmapp` DNAT rules on `nbif1`, filters them against an **explicit site allowlist**, and installs two isolated chains in the `nat` table without writing Flash, rebooting, or modifying WAN2/IPv6:
 
 - **Fail-closed allowlist**: `apply` and `recover` refuse to mirror all OEM `portmapp` rules silently. Operators must supply `--allow` (`proto:dport->dst_ip:dst_port`, `proto:dport`, or `dport`), `--allow-ports`, `NX1T_LOOPBACK_ALLOW`, or explicitly opt in with `--all-oem`.
-- **Atomic staging-chain swap & transactional rollback**: Rules are built into `NAT_LOOPBACK_PRE_NEW` / `NAT_LOOPBACK_POST_NEW` first. If any rule insertion fails mid-build, a shell `EXIT` trap removes only the `_NEW` staging chains and leaves existing live `NAT_LOOPBACK_PRE` / `NAT_LOOPBACK_POST` chains untouched. Once both staging jumps are active at position 1, old chains are removed and `_NEW` chains are renamed atomically via `iptables -t nat -E`.
-- **Strict jump diagnostics**: Verifies that `PREROUTING` has **exactly one** jump to `NAT_LOOPBACK_PRE` at position 1, `POSTROUTING` has **exactly one** jump to `NAT_LOOPBACK_POST` at position 1, chain bodies match the live `nbif1` IP, and zero `_NEW` staging chains remain.
+- **Staged swap with backup-chain rollback**: Rules are built into `NAT_LOOPBACK_PRE_NEW` / `NAT_LOOPBACK_POST_NEW` first, and existing live chains are preserved by renaming them to `NAT_LOOPBACK_PRE_OLD` / `NAT_LOOPBACK_POST_OLD` rather than deleting them upfront. After both `_NEW` chains are renamed to `NAT_LOOPBACK_PRE` / `NAT_LOOPBACK_POST` and both live jumps are verified via `iptables -t nat -C`, the `_OLD` backup chains are removed. Because `iptables` executes `PREROUTING` and `POSTROUTING` chain commands sequentially (not as a single kernel transaction), the script uses a shell `EXIT` trap so any build or commit-phase failure (including either `-E` rename failing) removes `_NEW`/half-committed chains and renames `_OLD` back to restore both original chains and jumps.
+- **Strict jump diagnostics**: Verifies that `PREROUTING` has **exactly one** jump to `NAT_LOOPBACK_PRE` at position 1, `POSTROUTING` has **exactly one** jump to `NAT_LOOPBACK_POST` at position 1, chain bodies match the live `nbif1` IP, and zero `_NEW`/`_OLD` chains remain.
 - Every write uses the repository's shared write lock (`device_write_lock`), append-only journal, and durable pre/post checkpoints.
 
 ## Usage & Power-Outage Recovery
@@ -29,7 +29,7 @@ Because `portmapp` does not match `-i br0` and `wansrcnat` does not masquerade `
 # Idempotent power-outage / DHCP-renew recovery (recommended after reboot or WAN1 IP change):
 # - Checks routerctl resume state first (refuses to write if block_write=True)
 # - Exits with state="already_healthy" (zero writes) if chains already match live nbif1/portmapp
-# - Automatically rebuilds NAT_LOOPBACK_PRE/POST atomically with pre/post checkpoints if missing or stale
+# - Automatically rebuilds NAT_LOOPBACK_PRE/POST via staged _NEW/_OLD swap with pre/post checkpoints if missing or stale
 .\.venv\Scripts\python.exe tools\nx1t_nat_loopback.py recover --allow-ports 80,443
 
 # Exact rule allowlist example (proto:dport->dst_ip:dst_port)

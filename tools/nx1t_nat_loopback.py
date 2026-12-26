@@ -2,9 +2,11 @@
 
 Mirrors allowlisted OEM `portmapp` DNAT rules from `nbif1` onto `br0` using
 dedicated `NAT_LOOPBACK_PRE` / `NAT_LOOPBACK_POST` chains in the `nat` table.
-Uses atomic staging chains (`_NEW`) with transactional rollback on partial
-failure, verifies jump uniqueness and position-1 placement, and integrates with
-the repo's shared write lock, journal, and durable pre/post checkpoints.
+Uses staged chains (`_NEW`) and backup chains (`_OLD`) with commit-phase
+rollback on any build or rename failure (preserving and restoring both live
+chains and jumps if either rename fails), verifies jump uniqueness and
+position-1 placement, and integrates with the repo's shared write lock,
+journal, and durable pre/post checkpoints.
 Does not write Flash, does not reboot, and leaves WAN2 and IPv6 untouched.
 """
 
@@ -27,6 +29,8 @@ PRE_CHAIN = "NAT_LOOPBACK_PRE"
 POST_CHAIN = "NAT_LOOPBACK_POST"
 PRE_STAGING = "NAT_LOOPBACK_PRE_NEW"
 POST_STAGING = "NAT_LOOPBACK_POST_NEW"
+PRE_BACKUP = "NAT_LOOPBACK_PRE_OLD"
+POST_BACKUP = "NAT_LOOPBACK_POST_OLD"
 
 PORTMAPP_RE = re.compile(
     r"^-A portmapp -d (?P<wan_ip>\d+\.\d+\.\d+\.\d+)/32 -i nbif1 "
@@ -204,8 +208,9 @@ def diagnose_loopback(nat_rules_text, rules, lan_cidr):
         issues.append("post_chain_mismatch")
 
     staging_leftover = any(
-        PRE_STAGING in l or POST_STAGING in l
+        ch in l
         for l in lines
+        for ch in (PRE_STAGING, POST_STAGING, PRE_BACKUP, POST_BACKUP)
     )
     if staging_leftover:
         issues.append("staging_chain_leftover")
@@ -231,6 +236,12 @@ def build_rollback_cmd():
         f"iptables -t nat -X {PRE_STAGING} 2>/dev/null || true",
         f"iptables -t nat -F {POST_STAGING} 2>/dev/null || true",
         f"iptables -t nat -X {POST_STAGING} 2>/dev/null || true",
+        f"while iptables -t nat -D PREROUTING -j {PRE_BACKUP} 2>/dev/null; do :; done",
+        f"while iptables -t nat -D POSTROUTING -j {POST_BACKUP} 2>/dev/null; do :; done",
+        f"iptables -t nat -F {PRE_BACKUP} 2>/dev/null || true",
+        f"iptables -t nat -X {PRE_BACKUP} 2>/dev/null || true",
+        f"iptables -t nat -F {POST_BACKUP} 2>/dev/null || true",
+        f"iptables -t nat -X {POST_BACKUP} 2>/dev/null || true",
         f"while iptables -t nat -D PREROUTING -j {PRE_CHAIN} 2>/dev/null; do :; done",
         f"while iptables -t nat -D POSTROUTING -j {POST_CHAIN} 2>/dev/null; do :; done",
         f"iptables -t nat -F {PRE_CHAIN} 2>/dev/null || true",
@@ -241,33 +252,65 @@ def build_rollback_cmd():
 
 
 def build_apply_cmd(rules, lan_cidr):
-    """Build a transactional, multiline-safe shell script for atomic NAT loopback apply.
+    """Build a staged, multiline-safe shell script with full commit-phase rollback.
 
-    Populates staging chains (`NAT_LOOPBACK_PRE_NEW` / `NAT_LOOPBACK_POST_NEW`) first.
-    If any rule insertion or jump hook fails, the trap removes only the staging chains
-    and leaves any previously active `NAT_LOOPBACK_PRE` / `NAT_LOOPBACK_POST` intact.
-    Once both staging jumps are active at position 1, old chains are removed and
-    staging chains are renamed atomically via `iptables -t nat -E`.
+    1. Populates staging chains (`_NEW`) without touching live chains.
+    2. Inserts position-1 jumps to `_NEW`, then preserves any existing live chains
+       by renaming them to `_OLD` (keeping both old chains and jumps recoverable).
+    3. Renames `_NEW` -> live (`PRE` then `POST`) and verifies both live jumps
+       via `iptables -t nat -C`.
+    4. Only AFTER commit verification succeeds, unhooks and removes `_OLD`.
+
+    If ANY step fails before commit verification completes (including either
+    `-E _NEW -> live` rename), the EXIT trap removes `_NEW`, drops any
+    half-committed new live chain, and renames `_OLD` back to live so both
+    original chains and jumps are restored intact.
     """
     cmds = [
         "set -e",
-        "SWAPPED=0",
-        "cleanup_staging() {",
-        '  [ "$SWAPPED" = "1" ] && return 0',
+        "COMMITTED=0",
+        "PRE_RENAMED=0",
+        "POST_RENAMED=0",
+        "OLD_PRE_SAVED=0",
+        "OLD_POST_SAVED=0",
+        "rollback_on_error() {",
+        '  [ "$COMMITTED" = "1" ] && return 0',
         f"  while iptables -t nat -D PREROUTING -j {PRE_STAGING} 2>/dev/null; do :; done",
         f"  while iptables -t nat -D POSTROUTING -j {POST_STAGING} 2>/dev/null; do :; done",
         f"  iptables -t nat -F {PRE_STAGING} 2>/dev/null || true",
         f"  iptables -t nat -X {PRE_STAGING} 2>/dev/null || true",
         f"  iptables -t nat -F {POST_STAGING} 2>/dev/null || true",
         f"  iptables -t nat -X {POST_STAGING} 2>/dev/null || true",
+        '  if [ "$PRE_RENAMED" = "1" ]; then',
+        f"    while iptables -t nat -D PREROUTING -j {PRE_CHAIN} 2>/dev/null; do :; done",
+        f"    iptables -t nat -F {PRE_CHAIN} 2>/dev/null || true",
+        f"    iptables -t nat -X {PRE_CHAIN} 2>/dev/null || true",
+        "  fi",
+        '  if [ "$POST_RENAMED" = "1" ]; then',
+        f"    while iptables -t nat -D POSTROUTING -j {POST_CHAIN} 2>/dev/null; do :; done",
+        f"    iptables -t nat -F {POST_CHAIN} 2>/dev/null || true",
+        f"    iptables -t nat -X {POST_CHAIN} 2>/dev/null || true",
+        "  fi",
+        '  if [ "$OLD_PRE_SAVED" = "1" ]; then',
+        f"    iptables -t nat -E {PRE_BACKUP} {PRE_CHAIN} 2>/dev/null || true",
+        "  fi",
+        '  if [ "$OLD_POST_SAVED" = "1" ]; then',
+        f"    iptables -t nat -E {POST_BACKUP} {POST_CHAIN} 2>/dev/null || true",
+        "  fi",
         "}",
-        "trap cleanup_staging EXIT",
+        "trap rollback_on_error EXIT",
         f"while iptables -t nat -D PREROUTING -j {PRE_STAGING} 2>/dev/null; do :; done",
         f"while iptables -t nat -D POSTROUTING -j {POST_STAGING} 2>/dev/null; do :; done",
         f"iptables -t nat -F {PRE_STAGING} 2>/dev/null || true",
         f"iptables -t nat -X {PRE_STAGING} 2>/dev/null || true",
         f"iptables -t nat -F {POST_STAGING} 2>/dev/null || true",
         f"iptables -t nat -X {POST_STAGING} 2>/dev/null || true",
+        f"while iptables -t nat -D PREROUTING -j {PRE_BACKUP} 2>/dev/null; do :; done",
+        f"while iptables -t nat -D POSTROUTING -j {POST_BACKUP} 2>/dev/null; do :; done",
+        f"iptables -t nat -F {PRE_BACKUP} 2>/dev/null || true",
+        f"iptables -t nat -X {PRE_BACKUP} 2>/dev/null || true",
+        f"iptables -t nat -F {POST_BACKUP} 2>/dev/null || true",
+        f"iptables -t nat -X {POST_BACKUP} 2>/dev/null || true",
         f"iptables -t nat -N {PRE_STAGING}",
         f"iptables -t nat -N {POST_STAGING}",
     ]
@@ -284,16 +327,32 @@ def build_apply_cmd(rules, lan_cidr):
     cmds.extend([
         f"iptables -t nat -I PREROUTING 1 -j {PRE_STAGING}",
         f"iptables -t nat -I POSTROUTING 1 -j {POST_STAGING}",
-        f"while iptables -t nat -D PREROUTING -j {PRE_CHAIN} 2>/dev/null; do :; done",
-        f"while iptables -t nat -D POSTROUTING -j {POST_CHAIN} 2>/dev/null; do :; done",
-        f"iptables -t nat -F {PRE_CHAIN} 2>/dev/null || true",
-        f"iptables -t nat -X {PRE_CHAIN} 2>/dev/null || true",
-        f"iptables -t nat -F {POST_CHAIN} 2>/dev/null || true",
-        f"iptables -t nat -X {POST_CHAIN} 2>/dev/null || true",
+        f"if iptables -t nat -L {PRE_CHAIN} >/dev/null 2>&1; then",
+        f"  iptables -t nat -E {PRE_CHAIN} {PRE_BACKUP}",
+        "  OLD_PRE_SAVED=1",
+        "fi",
+        f"if iptables -t nat -L {POST_CHAIN} >/dev/null 2>&1; then",
+        f"  iptables -t nat -E {POST_CHAIN} {POST_BACKUP}",
+        "  OLD_POST_SAVED=1",
+        "fi",
         f"iptables -t nat -E {PRE_STAGING} {PRE_CHAIN}",
+        "PRE_RENAMED=1",
         f"iptables -t nat -E {POST_STAGING} {POST_CHAIN}",
-        "SWAPPED=1",
+        "POST_RENAMED=1",
+        f"iptables -t nat -C PREROUTING -j {PRE_CHAIN}",
+        f"iptables -t nat -C POSTROUTING -j {POST_CHAIN}",
+        "COMMITTED=1",
         "trap - EXIT",
+        'if [ "$OLD_PRE_SAVED" = "1" ]; then',
+        f"  while iptables -t nat -D PREROUTING -j {PRE_BACKUP} 2>/dev/null; do :; done",
+        f"  iptables -t nat -F {PRE_BACKUP} 2>/dev/null || true",
+        f"  iptables -t nat -X {PRE_BACKUP} 2>/dev/null || true",
+        "fi",
+        'if [ "$OLD_POST_SAVED" = "1" ]; then',
+        f"  while iptables -t nat -D POSTROUTING -j {POST_BACKUP} 2>/dev/null; do :; done",
+        f"  iptables -t nat -F {POST_BACKUP} 2>/dev/null || true",
+        f"  iptables -t nat -X {POST_BACKUP} 2>/dev/null || true",
+        "fi",
     ])
     return "\n".join(cmds)
 
@@ -440,7 +499,7 @@ async def run_action(action, timeout, allow_specs=None, allow_all_oem=False):
                 ) as pre_doc:
                     (await writer._operation(build_rollback_cmd(), effect="write")).require()
                     nat_after = (await reader._operation("iptables -t nat -S", effect="read")).require().output
-                    for ch in (PRE_CHAIN, POST_CHAIN, PRE_STAGING, POST_STAGING):
+                    for ch in (PRE_CHAIN, POST_CHAIN, PRE_STAGING, POST_STAGING, PRE_BACKUP, POST_BACKUP):
                         if ch in nat_after:
                             raise RuntimeError(f"NAT loopback chain {ch} still present after rollback")
                     post_doc = await capture(reader, "WAN1-nat-loopback", "post-rollback", "Read only", rollback_desc)

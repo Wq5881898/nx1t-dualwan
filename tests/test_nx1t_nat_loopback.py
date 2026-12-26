@@ -50,7 +50,7 @@ SAMPLE_NAT_APPLIED_80_443 = """\
 """
 
 MOCK_IPTABLES = r"""#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 state_file = os.environ["MOCK_STATE"]
 fail_on = os.environ.get("MOCK_FAIL_ON", "")
 args = sys.argv[1:]
@@ -81,13 +81,20 @@ elif op == "-X":
     if ch not in st["chains"] or st["chains"][ch]:
         sys.exit(1)
     del st["chains"][ch]
+elif op == "-L":
+    if ch not in st["chains"]:
+        sys.exit(1)
+elif op == "-C":
+    spec = " ".join(args[4:])
+    if ch not in st["chains"] or spec not in st["chains"][ch]:
+        sys.exit(1)
 elif op == "-E":
     new_ch = args[4]
     if ch not in st["chains"] or new_ch in st["chains"]:
         sys.exit(1)
     st["chains"][new_ch] = st["chains"].pop(ch)
     for k, rules in st["chains"].items():
-        st["chains"][k] = [r.replace(f"-j {ch}", f"-j {new_ch}") for r in rules]
+        st["chains"][k] = [re.sub(rf"(-j ){re.escape(ch)}(?=$|\s)", rf"\g<1>{new_ch}", r) for r in rules]
 elif op == "-A":
     st["chains"][ch].append(" ".join(args[4:]))
 elif op == "-I":
@@ -243,15 +250,62 @@ class TestNatLoopback(unittest.TestCase):
         self.assertNotIn("NAT_LOOPBACK_POST_NEW", chains_after_fail)
         self.assertEqual(chains_after_fail, existing_live)
 
-        # 2. Clean atomic apply replaces old chains cleanly with zero leftover staging chains
+        # 2. Clean staged swap replaces old chains cleanly with zero leftover _NEW/_OLD chains
         rc_ok, chains_after_ok = _run_apply_script_in_mock(apply_cmd, existing_live)
         self.assertEqual(rc_ok, 0)
-        self.assertNotIn("NAT_LOOPBACK_PRE_NEW", chains_after_ok)
-        self.assertNotIn("NAT_LOOPBACK_POST_NEW", chains_after_ok)
+        for ch in ("NAT_LOOPBACK_PRE_NEW", "NAT_LOOPBACK_POST_NEW", "NAT_LOOPBACK_PRE_OLD", "NAT_LOOPBACK_POST_OLD"):
+            self.assertNotIn(ch, chains_after_ok)
         self.assertEqual(chains_after_ok["PREROUTING"], ["-j NAT_LOOPBACK_PRE", "-j portmapp"])
         self.assertEqual(chains_after_ok["POSTROUTING"], ["-j NAT_LOOPBACK_POST"])
         self.assertEqual(len(chains_after_ok["NAT_LOOPBACK_PRE"]), 2)
         self.assertEqual(len(chains_after_ok["NAT_LOOPBACK_POST"]), 2)
+
+    def test_commit_phase_prerouting_rename_failure_restores_both_old_chains(self):
+        rules = lb.parse_portmapp_rules(SAMPLE_NAT_BASE)
+        sel, _ = lb.filter_portmapp_rules(rules, allow_specs=lb.parse_allow_specs(allow_ports="80,443"))
+        apply_cmd = lb.build_apply_cmd(sel, "192.0.2.0/24")
+
+        existing_live = {
+            "PREROUTING": ["-j NAT_LOOPBACK_PRE", "-j portmapp"],
+            "POSTROUTING": ["-j NAT_LOOPBACK_POST"],
+            "NAT_LOOPBACK_PRE": ["OLD_PRE_RULE"],
+            "NAT_LOOPBACK_POST": ["OLD_POST_RULE"],
+        }
+
+        rc, chains = _run_apply_script_in_mock(
+            apply_cmd, existing_live, fail_on="-E NAT_LOOPBACK_PRE_NEW NAT_LOOPBACK_PRE"
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(chains, existing_live)
+
+    def test_commit_phase_postrouting_rename_failure_restores_both_old_chains_and_fresh_install_clean(self):
+        rules = lb.parse_portmapp_rules(SAMPLE_NAT_BASE)
+        sel, _ = lb.filter_portmapp_rules(rules, allow_specs=lb.parse_allow_specs(allow_ports="80,443"))
+        apply_cmd = lb.build_apply_cmd(sel, "192.0.2.0/24")
+
+        # Case A: existing live loopback -> POSTROUTING rename failure must revert PRE too and restore both old chains
+        existing_live = {
+            "PREROUTING": ["-j NAT_LOOPBACK_PRE", "-j portmapp"],
+            "POSTROUTING": ["-j NAT_LOOPBACK_POST"],
+            "NAT_LOOPBACK_PRE": ["OLD_PRE_RULE"],
+            "NAT_LOOPBACK_POST": ["OLD_POST_RULE"],
+        }
+        rc_a, chains_a = _run_apply_script_in_mock(
+            apply_cmd, existing_live, fail_on="-E NAT_LOOPBACK_POST_NEW NAT_LOOPBACK_POST"
+        )
+        self.assertNotEqual(rc_a, 0)
+        self.assertEqual(chains_a, existing_live)
+
+        # Case B: fresh install (no previous loopback) -> POSTROUTING rename failure leaves zero half-applied chains
+        fresh_base = {
+            "PREROUTING": ["-j portmapp"],
+            "POSTROUTING": [],
+        }
+        rc_b, chains_b = _run_apply_script_in_mock(
+            apply_cmd, fresh_base, fail_on="-E NAT_LOOPBACK_POST_NEW NAT_LOOPBACK_POST"
+        )
+        self.assertNotEqual(rc_b, 0)
+        self.assertEqual(chains_b, fresh_base)
 
 
 if __name__ == "__main__":
