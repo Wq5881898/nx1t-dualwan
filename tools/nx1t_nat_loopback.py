@@ -13,11 +13,15 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import sys
 
 from checkpoint import capture, prechange, resume_state
+import observations as obs
 from router_session import ControlError, Credentials, Journal, ROOT, Session
 from router_transfer import device_write_lock
+
+REMOTE_PROBE = "/tmp/dns-transport-probe-arm"
 
 PRE_CHAIN = "NAT_LOOPBACK_PRE"
 POST_CHAIN = "NAT_LOOPBACK_POST"
@@ -294,16 +298,24 @@ def build_apply_cmd(rules, lan_cidr):
     return "\n".join(cmds)
 
 
-async def verify_wan1_tcp_udp(session):
-    """Verify WAN1 IPv4 health without relying on flaky ICMP ping."""
-    probe = await session._operation(
-        "if [ -x /tmp/dns-transport-probe-arm ]; then /tmp/dns-transport-probe-arm; "
-        "else ping -c 2 -W 3 1.1.1.1; fi",
+async def verify_wan1_tcp_udp(s, doc):
+    """Verify WAN1 IPv4 health via TCP+UDP 6/6 probe (or source-bound ICMP fallback)."""
+    ip = obs.interface_ips(doc["queries"]["ip -4 addr show"]["output"])["nbif1"]
+    port = 41000 + secrets.randbelow(17000)
+    reply = (await s._operation(
+        f"if [ -x {REMOTE_PROBE} ]; then GOMAXPROCS=2 {REMOTE_PROBE} 1.1.1.1:53 tcp={ip}:{port} udp={ip}:{port+1}; "
+        f"else ping -I {ip} -c 2 -W 3 1.1.1.1 || ping -I {ip} -c 2 -W 3 8.8.8.8; fi",
         effect="read",
-    )
-    if probe.ok and ("summary: 6/6" in probe.output or "bytes from 1.1.1.1" in probe.output):
-        return True, "WAN1 IPv4 verified"
-    return False, f"WAN1 IPv4 probe failed: {probe.output.strip()[:200]}"
+        timeout=18,
+    )).require().output.strip()
+    if "bytes from " in reply:
+        return
+    rows = [json.loads(line) for line in reply.splitlines()]
+    if {x["protocol"] for x in rows} != {"tcp", "udp"} or not all(
+        len(x["exchanges"]) == 3 and x["local"].startswith(ip + ":") for x in rows
+    ):
+        raise ControlError("WAN1 TCP+UDP 6/6 probe failed")
+    print("WAN1 TCP+UDP 6/6", doc["id"], flush=True)
 
 
 async def run_action(action, timeout, allow_specs=None, allow_all_oem=False):

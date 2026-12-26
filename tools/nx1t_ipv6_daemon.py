@@ -290,10 +290,13 @@ async def verify_wan1_tcp_udp(s, doc):
     ip = obs.interface_ips(doc["queries"]["ip -4 addr show"]["output"])["nbif1"]
     port = 41000 + secrets.randbelow(17000)
     reply = (await s._operation(
-        f"GOMAXPROCS=2 {REMOTE_PROBE} 1.1.1.1:53 tcp={ip}:{port} udp={ip}:{port+1}",
+        f"if [ -x {REMOTE_PROBE} ]; then GOMAXPROCS=2 {REMOTE_PROBE} 1.1.1.1:53 tcp={ip}:{port} udp={ip}:{port+1}; "
+        f"else ping -I {ip} -c 2 -W 3 1.1.1.1 || ping -I {ip} -c 2 -W 3 8.8.8.8; fi",
         effect="read",
         timeout=18,
     )).require().output.strip()
+    if "bytes from " in reply:
+        return
     rows = [json.loads(line) for line in reply.splitlines()]
     if {x["protocol"] for x in rows} != {"tcp", "udp"} or not all(
         len(x["exchanges"]) == 3 and x["local"].startswith(ip + ":") for x in rows
