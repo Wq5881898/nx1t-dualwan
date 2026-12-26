@@ -20,21 +20,27 @@
 
 ## 可选业务转发与内网 NAT 回环
 
-先确认该现场是否使用端口映射。只恢复现场清单中明确需要的业务，并以本次 WAN 租约及目标 LAN 主机的地址为准。若原厂虚拟服务器已经有对应条目，先核对归属和范围，避免重复。之前的项目现场有三条转发，私有恢复包已保留对应的恢复卡和配置。通用过程和验收方式见 [端口映射说明](PORT-FORWARDS.md)。
+先确认该现场是否使用端口映射。只恢复现场清单中明确需要的业务，并以本次 WAN 租约及目标 LAN 主机的地址为准。若原厂虚拟服务器已经有对应条目，先核对归属和范围，避免重复。通用过程和验收边界见 [端口映射说明](PORT-FORWARDS.md)。
 
-若现场需要内网设备通过公网域名/公网 IP 访问已映射服务（Hairpin NAT），在 WAN1 防护和原厂 `portmapp` 就绪后，执行幂等内存态恢复（自动读取本次真实 `nbif1` 租约与 `portmapp` 条目，不回放旧 IP、不写 Flash，且带共享写锁与写前/写后检查点；详细说明见 [NAT 回环恢复手册](NAT-LOOPBACK-RUNBOOK.md)）：
+若现场需要内网设备通过公网域名/公网 IP 访问已映射服务（Hairpin NAT），在 WAN1 防护和原厂 `portmapp` 就绪后，按**显式授权白名单**执行幂等内存态恢复（采用 `_NEW` 暂存链原子切换，中途失败自动回退且不影响现有链；默认拒绝无白名单全量镜像；不写 Flash，断电后自动清空需重新执行；详见 [NAT 回环恢复手册](NAT-LOOPBACK-RUNBOOK.md)）：
 
 ```powershell
-.\.venv\Scripts\python.exe tools/nx1t_nat_loopback.py recover
+# 示例：仅镜像现场授权的 80/443 端口（或用 --allow tcp:443->192.0.2.5:443 / NX1T_LOOPBACK_ALLOW）
+.\.venv\Scripts\python.exe tools/nx1t_nat_loopback.py recover --allow-ports 80,443
 ```
 
 ## WAN1 常驻内存态 IPv6（DHCPv6-PD + 定向 RA + 入站防护）
 
-若现场需要为指定 LAN 主机持续提供公网 IPv6 出站与直连（不启用原厂 IPv6、不写 Flash），在 WAN1 就绪后执行幂等恢复命令启动路由器侧 24/7 内存态守护进程（`odhcp6c` 自动续租/换前缀 + `NXV6_GUARD` 入站防护先于路由/RA 生效 + 定向 `radvd`；详细说明见 [IPv6 常驻守护与恢复手册](IPV6-DAEMON-RUNBOOK.md)）：
+若现场需要为指定 LAN 主机持续提供公网 IPv6 出站与直连（不启用原厂 IPv6、不写 Flash、断电后需重新恢复），在 WAN1 就绪且本机已备好 ARM 依赖包后，按现场客户端链路本地清单执行幂等恢复命令启动路由器侧 24/7 内存态守护进程（详见 [IPv6 常驻守护与恢复手册](IPV6-DAEMON-RUNBOOK.md)）：
 
 ```powershell
-.\.venv\Scripts\python.exe tools/nx1t_ipv6_daemon.py recover
+# 示例：通过 --client / --clients-file 或环境变量 NX1T_IPV6_CLIENTS 指定本现场客户端 fe80:: 地址
+.\.venv\Scripts\python.exe tools/nx1t_ipv6_daemon.py recover --clients-file C:\path\to\site-ipv6-clients.txt
 ```
+
+> **入口区分与验收边界**：
+> - `tools/nx1t_ipv6_daemon.py`（本公开仓库自带）为 **24/7 常驻内存态守护进程**入口；
+> - 短窗口单次/看门狗验收工具（`wan1_ipv6_renumber.py`）仅保留在本机私有现场包中，见 [IPv6 换前缀操作说明](../modules/nx1t-ipv6/RENUMBER-RUNBOOK.md)。
 
 ## 选择 WAN2 恢复版本
 

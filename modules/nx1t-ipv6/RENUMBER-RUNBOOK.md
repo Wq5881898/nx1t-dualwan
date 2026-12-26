@@ -2,6 +2,10 @@
 
 本文档说明如何将 DHCPv6-PD 回调事件接入 NX1-T 实机适配器，在保持 WAN1 入站防护、原厂 IPv6 关闭及 WAN2/IPv4 不变的前提下，完成双客户端定向 RA 更新、旧前缀弃用及异常安全回退。
 
+> **入口与仓库边界说明**：
+> - **24/7 常驻内存态守护进程**：使用本公开仓库自带的 `tools/nx1t_ipv6_daemon.py`、`tools/ipv6_pd_daemon_hook.sh` 和 `tools/ipv6_pd_daemon_stop.sh`，操作与断电恢复流程见 [IPv6 常驻守护与恢复手册](../../docs/IPV6-DAEMON-RUNBOOK.md)。
+> - **短窗口单次/看门狗验收器**：下文提到的 `wan1_ipv6_renumber.py` 仅保留在现场本机私有工作区（含本机客户端列表、凭据和 ARM 二进制缓存），不随公开仓库分发；干净克隆执行离线演练请直接运行公开仓库中的 `tests/test_nx1t_ipv6_daemon.py` 与 `tools/nx1t_ipv6_daemon.py`。
+
 ## 前置检查
 
 1. 离线核对本机状态无未决写入：
@@ -12,47 +16,34 @@
    ```powershell
    python tools/routerctl.py checkpoint --experiment "ipv6-renumber" --stage "pre" --plan "Read-only baseline" --rollback "No writes"
    ```
-3. 核实两台目标客户端各自具有唯一且互异的 WLAN 链路本地地址（`fe80::...`），以及独立外网探测节点具备公网 IPv6。
+3. 核实目标客户端各自具有唯一且互异的链路本地地址（`fe80::...`），以及独立外网探测节点具备公网 IPv6。
 
 ## 本地联调与回归测试
 
-运行策略、控制器及实机适配器（有状态模拟路由器）全部单元测试：
+在公开仓库干净克隆中运行常驻守护进程与 NAT 回环的单元测试及故障注入测试：
+
+```powershell
+python -m unittest -v tests/test_nx1t_ipv6_daemon.py tests/test_nx1t_nat_loopback.py
+```
+
+在本机完整工作区中运行全部 IPv6 策略、控制器、看门狗、实机适配器与守护进程测试：
 
 ```powershell
 python -m unittest discover -s tests -p "test_*ipv6*.py" -v
 ```
 
-离线核验 RAM 运行包构建与 SHA256 校验：
-
-```powershell
-python tools/wan1_ipv6_renumber.py
-```
-
 ## 换前缀执行顺序与安全边界
 
-1. **防护先于路由**：为新 `/64` 创建独立 `ip6tables` 链（放行 `ESTABLISHED,RELATED`，其余 `DROP`），在 `INPUT` 与 `FORWARD` 挂载针对该 `/64` 的拦截规则并复核 `ip6tables -C`。
-2. **路由与策略安装**：仅在防护确认就绪后安装 `br0` 路由（`metric 528`）、策略路由表 `606` 默认下一跳及独立策略规则槽（`19061`/`19062`）。
-3. **核验先于通告**：校验 WAN1 接口身份、OEM `nbif0` 关闭状态、`all/forwarding=1`、全部防护规则及 `ip -6 route get ... iif br0` 查表结果。任一校验失败则中止通告，保留旧前缀不变，由 `tick()` 按「先删候选路由、再删候选防护」安全回退。
-4. **仅双机定向 RA**：写入 `ra.next`（权限 `600`），通过 `radvd -c -C` 语法校验后原子替换 `ra.conf`；换前缀时同时通告新 `/64`（短生命周期）与旧 `/64`（首选/有效寿命 `0/0`），仅面向已核对的两台 WLAN 链路本地地址。
-5. **旧前缀退场**：等待客户端接收弃用 RA 后，先删除旧 `/64` 策略规则与路由并核实清空，**仅在旧路由确认清空后**记录规则计数并删除旧 `/64` 防护链。若删路由失败则保留旧防护，等待后续 `tick()` 重试。
-6. **看门狗与清理**：运行期间路由器侧 RAM 看门狗监控心跳；正常退出或心跳超时时自动发零寿命 RA、停 `radvd`、删路由并按序撤除防护，最终释放 DHCPv6 租约、清理 `/tmp/nxpd-*`、采集写后检查点并复核 WAN1 IPv4 连通性。
+1. **防护先于路由**：为新 `/64` 创建独立 `ip6tables` 链（放行 `ESTABLISHED,RELATED`，其余 `DROP`），在 `INPUT`（第 1 条）与 `FORWARD`（位于原厂链之前）挂载针对该 `/64` 的拦截规则并复核 `ip6tables -C`。
+2. **路由与策略安装**：仅在防护确认就绪后安装 `br0` 路由（`metric 528`）、策略路由表 `606` 默认下一跳及独立策略规则槽（`19061`/`19062`），所有对象写入前先记录到 `owned.ledger`。
+3. **核验先于通告**：校验 WAN1 接口身份、OEM `nbif0` 关闭状态、`all/forwarding=1`、全部防护规则及查表结果。任一校验失败则中止通告，保留旧前缀不变。
+4. **仅定向 RA 且生命周期跟随真实租期**：写入 `ra.conf`（权限 `600`），RA 的 `AdvValidLifetime` / `AdvPreferredLifetime` / `AdvDefaultLifetime` 严格受真实 DHCPv6-PD 与上游 RA 剩余寿命约束；换前缀时同时通告新 `/64` 与旧 `/64`（`0/0` 弃用），仅面向已核对的目标客户端链路本地地址。
+5. **旧前缀退场与三态回读**：等待弃用窗口后，仅按 `owned.ledger` 逐条删除旧 `/64` 策略规则与路由（绝不整表 flush `table 606`）。任何删除失败、`ip ... show` 回读失败或 `radvd` `SIGHUP` 失败，都保留旧防护与现场证据并报错退出。
+6. **停机与断电边界**：全部状态位于内存态 `/tmp`，不写 Flash、不重启。断电后清空，需按 [RECOVERY.md](../../docs/RECOVERY.md) 恢复。
 
-## 实机验收入口
+## 实机验收结论分类
 
-- 单窗口实机验收（验证当前委派 `/56`、入站防护、双机公网 IPv6 出站/回程与并发直连，随后自动撤回）：
-  ```powershell
-  python tools/wan1_ipv6_renumber.py --live-once
-  ```
-- 修订版看门狗失联实机验收（停止心跳触发路由器侧看门狗按 `owned.ledger` 精确撤回 RA/路由/防护，并核验双机退场）：
-  ```powershell
-  python tools/wan1_ipv6_renumber.py --live-watchdog-test
-  ```
-- 单窗口实机续租与换前缀核验（验证初始直连后向 `odhcp6c` 发送 `SIGUSR1` 触发真实 `RENEW -> REPLY`，自动处理同前缀续租或 A→B 换前缀并复验双机直连）：
-  ```powershell
-  python tools/wan1_ipv6_renumber.py --live-renew-check
-  ```
-- 长窗口实机验收（等待自然续租或上游在租约内推送新 `/56` 并自动完成 A→B 切换验证）：
-  ```powershell
-  python tools/wan1_ipv6_renumber.py --live-hold
-  ```
-- 若上游在单次租约窗口内始终分配同一 `/56`，记录为「真实换前缀待验证」，严禁通过重启、写 Flash 或变更 Modem 模式强行触发。
+- **跨租约取得新 `/56` 与多机公网 IPv6 直连**：实机已通过。
+- **同 `/56` 下 A→B `/64` 切换与精确台账清理（含看门狗/停机脚本）**：实机与本地故障注入均已通过。
+- **单次运行窗口内运营商在线跨 `/56` 换前缀**：**待上游运营商触发实测**（观察窗口内上游未变更 `/56`，严禁通过重启、写 Flash 或变更 Modem 模式强行触发）。
+- **上传性能与首包追踪**：作为独立事项跟踪，不混入本阶段验收结论。

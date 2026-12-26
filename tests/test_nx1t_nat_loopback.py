@@ -1,5 +1,8 @@
-"""Unit tests for NX1-T RAM-only NAT loopback parsing and idempotent recovery."""
+"""Unit and fault-injection tests for NX1-T RAM-only NAT loopback."""
 
+import json
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -25,9 +28,10 @@ SAMPLE_NAT_BASE = """\
 -A PREROUTING -j portmapp
 -A portmapp -d 198.51.100.10/32 -i nbif1 -p tcp -m tcp --dport 443 -j DNAT --to-destination 192.0.2.5:443
 -A portmapp -d 198.51.100.10/32 -i nbif1 -p tcp -m tcp --dport 80 -j DNAT --to-destination 192.0.2.5:80
+-A portmapp -d 198.51.100.10/32 -i nbif1 -p tcp -m tcp --dport 2222 -j DNAT --to-destination 192.0.2.9:22
 """
 
-SAMPLE_NAT_APPLIED = """\
+SAMPLE_NAT_APPLIED_80_443 = """\
 -P PREROUTING ACCEPT
 -P POSTROUTING ACCEPT
 -N NAT_LOOPBACK_POST
@@ -42,39 +46,212 @@ SAMPLE_NAT_APPLIED = """\
 -A NAT_LOOPBACK_POST -s 192.0.2.0/24 -d 192.0.2.5/32 -o br0 -p tcp -m tcp --dport 80 -j MASQUERADE
 -A portmapp -d 198.51.100.10/32 -i nbif1 -p tcp -m tcp --dport 443 -j DNAT --to-destination 192.0.2.5:443
 -A portmapp -d 198.51.100.10/32 -i nbif1 -p tcp -m tcp --dport 80 -j DNAT --to-destination 192.0.2.5:80
+-A portmapp -d 198.51.100.10/32 -i nbif1 -p tcp -m tcp --dport 2222 -j DNAT --to-destination 192.0.2.9:22
 """
+
+MOCK_IPTABLES = r"""#!/usr/bin/env python3
+import json, os, sys
+state_file = os.environ["MOCK_STATE"]
+fail_on = os.environ.get("MOCK_FAIL_ON", "")
+args = sys.argv[1:]
+with open(state_file) as f:
+    st = json.load(f)
+
+def save():
+    with open(state_file, "w") as f:
+        json.dump(st, f)
+
+cmd_str = " ".join(args)
+if fail_on and fail_on in cmd_str:
+    sys.stderr.write(f"Injected failure on: {cmd_str}\n")
+    sys.exit(1)
+
+assert args[:2] == ["-t", "nat"], f"Unexpected table args: {args}"
+op = args[2]
+ch = args[3]
+if op == "-N":
+    if ch in st["chains"]:
+        sys.exit(1)
+    st["chains"][ch] = []
+elif op == "-F":
+    if ch not in st["chains"]:
+        sys.exit(1)
+    st["chains"][ch] = []
+elif op == "-X":
+    if ch not in st["chains"] or st["chains"][ch]:
+        sys.exit(1)
+    del st["chains"][ch]
+elif op == "-E":
+    new_ch = args[4]
+    if ch not in st["chains"] or new_ch in st["chains"]:
+        sys.exit(1)
+    st["chains"][new_ch] = st["chains"].pop(ch)
+    for k, rules in st["chains"].items():
+        st["chains"][k] = [r.replace(f"-j {ch}", f"-j {new_ch}") for r in rules]
+elif op == "-A":
+    st["chains"][ch].append(" ".join(args[4:]))
+elif op == "-I":
+    idx = int(args[4]) - 1
+    st["chains"][ch].insert(idx, " ".join(args[5:]))
+elif op == "-D":
+    spec = " ".join(args[4:])
+    if ch not in st["chains"] or spec not in st["chains"][ch]:
+        sys.exit(1)
+    st["chains"][ch].remove(spec)
+else:
+    sys.stderr.write(f"Unhandled mock iptables op: {args}\n")
+    sys.exit(2)
+save()
+sys.exit(0)
+"""
+
+
+def _run_apply_script_in_mock(apply_script, initial_chains, fail_on=""):
+    driver = f"""set -eu
+TD=$(mktemp -d /tmp/nxlb-XXXXXX)
+BIN="$TD/bin"
+mkdir -p "$BIN"
+trap 'rm -rf "$TD"' EXIT
+
+cat > "$BIN/iptables" <<'EOF_IPT'
+{MOCK_IPTABLES}
+EOF_IPT
+chmod +x "$BIN/iptables"
+
+cat > "$TD/state.json" <<'EOF_STATE'
+{json.dumps({"chains": initial_chains})}
+EOF_STATE
+
+cat > "$TD/apply.sh" <<'EOF_APPLY'
+{apply_script}
+EOF_APPLY
+
+export PATH="$BIN:$PATH"
+export MOCK_STATE="$TD/state.json"
+export MOCK_FAIL_ON='{fail_on}'
+
+set +e
+sh "$TD/apply.sh" >"$TD/out.txt" 2>&1
+RC=$?
+set -e
+printf 'RC=%s\n===STATE===\n' "$RC"
+cat "$TD/state.json"
+"""
+    cmd = ["wsl.exe", "-d", "Ubuntu", "-u", "root", "sh", "-s"] if os.name == "nt" else ["/bin/sh", "-s"]
+    proc = subprocess.run(cmd, input=driver.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.decode("utf-8", "replace"))
+    out = proc.stdout.decode("utf-8", "replace")
+    rc_line, state_json = out.split("===STATE===\n", 1)
+    return int(rc_line.strip().split("=", 1)[1]), json.loads(state_json)["chains"]
 
 
 class TestNatLoopback(unittest.TestCase):
     def test_parse_lan_cidr_and_portmapp(self):
         self.assertEqual(lb.parse_lan_cidr(SAMPLE_IP4), "192.0.2.0/24")
         rules = lb.parse_portmapp_rules(SAMPLE_NAT_BASE)
-        self.assertEqual(len(rules), 2)
+        self.assertEqual(len(rules), 3)
         self.assertEqual(rules[0]["wan_ip"], "198.51.100.10")
         self.assertEqual(rules[0]["dport"], "443")
         self.assertEqual(rules[0]["dst_ip"], "192.0.2.5")
 
-    def test_loopback_matches_detects_missing_applied_and_stale_wan_ip(self):
+    def test_allowlist_filtering_and_fail_closed(self):
         rules = lb.parse_portmapp_rules(SAMPLE_NAT_BASE)
-        self.assertFalse(lb.loopback_matches(SAMPLE_NAT_BASE, rules, "192.0.2.0/24"))
-        self.assertTrue(lb.loopback_matches(SAMPLE_NAT_APPLIED, rules, "192.0.2.0/24"))
+        with self.assertRaises(ValueError):
+            lb.filter_portmapp_rules(rules, allow_specs=[], allow_all_oem=False)
 
-        # Simulate WAN1 DHCPv4 lease change: portmapp updated to .20, loopback still at .10
-        stale_nat = SAMPLE_NAT_APPLIED.replace(
+        specs_ports = lb.parse_allow_specs(allow_ports="80,443")
+        sel, skip = lb.filter_portmapp_rules(rules, allow_specs=specs_ports)
+        self.assertEqual([r["dport"] for r in sel], ["443", "80"])
+        self.assertEqual([r["dport"] for r in skip], ["2222"])
+
+        specs_exact = lb.parse_allow_specs(allow_args=["tcp:443->192.0.2.5:443"])
+        sel2, skip2 = lb.filter_portmapp_rules(rules, allow_specs=specs_exact)
+        self.assertEqual(len(sel2), 1)
+        self.assertEqual(sel2[0]["dport"], "443")
+        self.assertEqual(len(skip2), 2)
+
+        all_sel, all_skip = lb.filter_portmapp_rules(rules, allow_specs=[], allow_all_oem=True)
+        self.assertEqual(len(all_sel), 3)
+        self.assertEqual(all_skip, [])
+
+        with self.assertRaises(ValueError):
+            lb.parse_allow_specs(allow_args=["invalid-spec"])
+
+    def test_diagnose_detects_order_duplicates_stale_ip_and_staging_leftover(self):
+        rules = lb.parse_portmapp_rules(SAMPLE_NAT_BASE)
+        sel, _ = lb.filter_portmapp_rules(rules, allow_specs=lb.parse_allow_specs(allow_ports="80,443"))
+
+        self.assertFalse(lb.loopback_matches(SAMPLE_NAT_BASE, sel, "192.0.2.0/24"))
+        self.assertTrue(lb.loopback_matches(SAMPLE_NAT_APPLIED_80_443, sel, "192.0.2.0/24"))
+
+        # Duplicate PREROUTING jump
+        dup = SAMPLE_NAT_APPLIED_80_443.replace(
+            "-A PREROUTING -j NAT_LOOPBACK_PRE",
+            "-A PREROUTING -j NAT_LOOPBACK_PRE\n-A PREROUTING -j NAT_LOOPBACK_PRE",
+        )
+        diag_dup = lb.diagnose_loopback(dup, sel, "192.0.2.0/24")
+        self.assertFalse(diag_dup["ok"])
+        self.assertIn("duplicate_prerouting_jump", diag_dup["issues"])
+
+        # PREROUTING jump not at position 1
+        misordered = SAMPLE_NAT_APPLIED_80_443.replace(
+            "-A PREROUTING -j NAT_LOOPBACK_PRE\n-A PREROUTING -j portmapp",
+            "-A PREROUTING -j portmapp\n-A PREROUTING -j NAT_LOOPBACK_PRE",
+        )
+        diag_order = lb.diagnose_loopback(misordered, sel, "192.0.2.0/24")
+        self.assertFalse(diag_order["ok"])
+        self.assertIn("prerouting_jump_not_first", diag_order["issues"])
+
+        # Leftover staging chain
+        leftover = SAMPLE_NAT_APPLIED_80_443 + "\n-N NAT_LOOPBACK_PRE_NEW\n"
+        diag_stage = lb.diagnose_loopback(leftover, sel, "192.0.2.0/24")
+        self.assertFalse(diag_stage["ok"])
+        self.assertIn("staging_chain_leftover", diag_stage["issues"])
+
+        # WAN1 DHCPv4 IP change
+        stale = SAMPLE_NAT_APPLIED_80_443.replace(
             "-A portmapp -d 198.51.100.10/32",
             "-A portmapp -d 198.51.100.20/32",
         )
-        new_rules = lb.parse_portmapp_rules(stale_nat)
-        self.assertFalse(lb.loopback_matches(stale_nat, new_rules, "192.0.2.0/24"))
+        new_sel, _ = lb.filter_portmapp_rules(
+            lb.parse_portmapp_rules(stale), allow_specs=lb.parse_allow_specs(allow_ports="80,443")
+        )
+        self.assertFalse(lb.loopback_matches(stale, new_sel, "192.0.2.0/24"))
 
-    def test_build_commands_use_multiline_safe_shell(self):
+    def test_atomic_apply_swap_and_transactional_rollback_on_partial_failure(self):
         rules = lb.parse_portmapp_rules(SAMPLE_NAT_BASE)
-        cmd = lb.build_apply_cmd(rules, "192.0.2.0/24")
-        self.assertTrue(cmd.startswith("set -e\n"))
-        self.assertIn("iptables -t nat -I PREROUTING 1 -j NAT_LOOPBACK_PRE", cmd)
-        self.assertIn("iptables -t nat -I POSTROUTING 1 -j NAT_LOOPBACK_POST", cmd)
-        for line in cmd.splitlines():
+        sel, _ = lb.filter_portmapp_rules(rules, allow_specs=lb.parse_allow_specs(allow_ports="80,443"))
+        apply_cmd = lb.build_apply_cmd(sel, "192.0.2.0/24")
+        for line in apply_cmd.splitlines():
             self.assertLess(len(line), 200)
+
+        existing_live = {
+            "PREROUTING": ["-j NAT_LOOPBACK_PRE", "-j portmapp"],
+            "POSTROUTING": ["-j NAT_LOOPBACK_POST"],
+            "NAT_LOOPBACK_PRE": ["OLD_PRE_RULE"],
+            "NAT_LOOPBACK_POST": ["OLD_POST_RULE"],
+        }
+
+        # 1. Inject failure mid-build (while adding port 80 rule to staging chain):
+        #    Must exit non-zero, clean staging chains, and leave existing live chains 100% untouched!
+        rc_fail, chains_after_fail = _run_apply_script_in_mock(
+            apply_cmd, existing_live, fail_on="--dport 80"
+        )
+        self.assertNotEqual(rc_fail, 0)
+        self.assertNotIn("NAT_LOOPBACK_PRE_NEW", chains_after_fail)
+        self.assertNotIn("NAT_LOOPBACK_POST_NEW", chains_after_fail)
+        self.assertEqual(chains_after_fail, existing_live)
+
+        # 2. Clean atomic apply replaces old chains cleanly with zero leftover staging chains
+        rc_ok, chains_after_ok = _run_apply_script_in_mock(apply_cmd, existing_live)
+        self.assertEqual(rc_ok, 0)
+        self.assertNotIn("NAT_LOOPBACK_PRE_NEW", chains_after_ok)
+        self.assertNotIn("NAT_LOOPBACK_POST_NEW", chains_after_ok)
+        self.assertEqual(chains_after_ok["PREROUTING"], ["-j NAT_LOOPBACK_PRE", "-j portmapp"])
+        self.assertEqual(chains_after_ok["POSTROUTING"], ["-j NAT_LOOPBACK_POST"])
+        self.assertEqual(len(chains_after_ok["NAT_LOOPBACK_PRE"]), 2)
+        self.assertEqual(len(chains_after_ok["NAT_LOOPBACK_POST"]), 2)
 
 
 if __name__ == "__main__":

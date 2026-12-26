@@ -11,45 +11,42 @@ On stock NX1-T firmware, Web UI port-forwarding rules are emitted into `iptables
 
 Because `portmapp` does not match `-i br0` and `wansrcnat` does not masquerade `br0 -> br0` hairpin traffic, LAN clients accessing `<WAN1_IPV4>:<PORT>` (or a public domain resolving to `<WAN1_IPV4>`) time out even though external clients succeed.
 
-## Solution (RAM-Only, Dynamic, Reversible)
+## Solution (RAM-Only, Allowlisted, Atomic Rollback)
 
-`tools/nx1t_nat_loopback.py` dynamically inspects the router's live `br0` LAN CIDR (`<LAN_CIDR>`) and active OEM `portmapp` DNAT rules on `nbif1`, then installs two isolated chains in the `nat` table without writing Flash, rebooting, or modifying WAN2/IPv6:
+`tools/nx1t_nat_loopback.py` dynamically inspects the router's live `br0` LAN CIDR (`<LAN_CIDR>`) and active OEM `portmapp` DNAT rules on `nbif1`, filters them against an **explicit site allowlist**, and installs two isolated chains in the `nat` table without writing Flash, rebooting, or modifying WAN2/IPv6:
 
-- `NAT_LOOPBACK_PRE` (inserted at top of `nat PREROUTING`):
-  - `-A NAT_LOOPBACK_PRE -i br0 -d <WAN1_IPV4>/32 -p <PROTO> --dport <PORT> -j DNAT --to-destination <SERVER_LAN_IP>:<DST_PORT>`
-- `NAT_LOOPBACK_POST` (inserted at top of `nat POSTROUTING`):
-  - `-A NAT_LOOPBACK_POST -s <LAN_CIDR> -d <SERVER_LAN_IP>/32 -o br0 -p <PROTO> --dport <DST_PORT> -j MASQUERADE`
-
-Every write uses the repository's shared write lock (`device_write_lock`), append-only journal, and durable pre/post checkpoints.
+- **Fail-closed allowlist**: `apply` and `recover` refuse to mirror all OEM `portmapp` rules silently. Operators must supply `--allow` (`proto:dport->dst_ip:dst_port`, `proto:dport`, or `dport`), `--allow-ports`, `NX1T_LOOPBACK_ALLOW`, or explicitly opt in with `--all-oem`.
+- **Atomic staging-chain swap & transactional rollback**: Rules are built into `NAT_LOOPBACK_PRE_NEW` / `NAT_LOOPBACK_POST_NEW` first. If any rule insertion fails mid-build, a shell `EXIT` trap removes only the `_NEW` staging chains and leaves existing live `NAT_LOOPBACK_PRE` / `NAT_LOOPBACK_POST` chains untouched. Once both staging jumps are active at position 1, old chains are removed and `_NEW` chains are renamed atomically via `iptables -t nat -E`.
+- **Strict jump diagnostics**: Verifies that `PREROUTING` has **exactly one** jump to `NAT_LOOPBACK_PRE` at position 1, `POSTROUTING` has **exactly one** jump to `NAT_LOOPBACK_POST` at position 1, chain bodies match the live `nbif1` IP, and zero `_NEW` staging chains remain.
+- Every write uses the repository's shared write lock (`device_write_lock`), append-only journal, and durable pre/post checkpoints.
 
 ## Usage & Power-Outage Recovery
 
 ```powershell
-# Inspect current OEM portmapp rules and loopback chain state (read-only)
-.venv\Scripts\python.exe tools\nx1t_nat_loopback.py status
+# Inspect current OEM portmapp rules and loopback chain diagnostics (read-only)
+.\.venv\Scripts\python.exe tools\nx1t_nat_loopback.py status --allow-ports 80,443
 
 # Idempotent power-outage / DHCP-renew recovery (recommended after reboot or WAN1 IP change):
 # - Checks routerctl resume state first (refuses to write if block_write=True)
 # - Exits with state="already_healthy" (zero writes) if chains already match live nbif1/portmapp
-# - Automatically rebuilds NAT_LOOPBACK_PRE/POST with pre/post checkpoints if missing or stale
-.venv\Scripts\python.exe tools\nx1t_nat_loopback.py recover
+# - Automatically rebuilds NAT_LOOPBACK_PRE/POST atomically with pre/post checkpoints if missing or stale
+.\.venv\Scripts\python.exe tools\nx1t_nat_loopback.py recover --allow-ports 80,443
 
-# Force re-apply RAM-only NAT loopback mirroring all active OEM portmapp rules
-.venv\Scripts\python.exe tools\nx1t_nat_loopback.py apply
+# Exact rule allowlist example (proto:dport->dst_ip:dst_port)
+.\.venv\Scripts\python.exe tools\nx1t_nat_loopback.py apply --allow tcp:443->192.0.2.5:443 --allow tcp:80->192.0.2.5:80
 
-# Cleanly remove both chains and verify removal
-.venv\Scripts\python.exe tools\nx1t_nat_loopback.py rollback
+# Cleanly remove both chains (and any staging chains) and verify removal
+.\.venv\Scripts\python.exe tools\nx1t_nat_loopback.py rollback
 ```
 
-## Power-Outage Recovery Order
+## Offline Tests
 
-Follow [RECOVERY.md](RECOVERY.md):
-1. Restore WAN1 ingress protection and confirm WAN1 DHCPv4 + OEM `portmapp` rules are active.
-2. Run `.venv\Scripts\python.exe tools\nx1t_nat_loopback.py recover` to restore `NAT_LOOPBACK_PRE` / `NAT_LOOPBACK_POST` from the **current** `nbif1` lease (never replaying a stale historical WAN IP).
-3. Verify HTTPS/HTTP access to the port-forwarded service from a LAN client via its public domain.
+```powershell
+.\.venv\Scripts\python.exe -m unittest -v tests/test_nx1t_nat_loopback.py
+```
 
-## Notes & Operational Boundaries
+## Notes & Scope Boundaries
 
-- **RAM-only**: Rules are cleared on router reboot; re-run `apply` after a reboot or if WAN1 DHCPv4 assigns a new public IP.
+- **RAM-only**: Rules are cleared on router reboot; re-run `recover --allow-ports ...` after a reboot or if WAN1 DHCPv4 assigns a new public IP (see [RECOVERY.md](RECOVERY.md)).
 - **No Flash write / no reboot**: OEM configuration and Flash partitions remain untouched.
-- **Verification**: Verified live on NX1-T with multiple LAN clients (Windows + Linux host) reaching the port-forwarded HTTPS service via its public domain with HTTP 200 responses, while `routerctl.py resume` remained clean (`block_write: False`, `damaged: []`).
+- **Verified scope**: Verified live on NX1-T with multiple LAN clients (Windows + Linux host) reaching the port-forwarded HTTP→HTTPS web reverse proxy (Caddy / STT service) via its public domain with HTTP 200 responses, while `routerctl.py resume` remained clean (`block_write: False`, `damaged: []`). Standalone external relay/VPS services are outside NX1-T router acceptance.

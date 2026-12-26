@@ -7,6 +7,6 @@
 3. 使用运行时规则的现场只增加业务所需的 DNAT 和匹配的窄范围 FORWARD。路由器自己的 WAN 管理端口由 INPUT 单独防护。避免和原厂已有条目重复。
 4. 在独立外网验证真实应用请求及回程，同时复查 WAN 管理面阻断和受信 LAN 管理。针对 VPN 分别验证 TCP/UDP 可达、认证、隧道和 LAN 访问。
 5. 将现场映射表和撤回步骤记录在本机恢复包。WAN 地址或 LAN 目标变化时按当前值重新核对。把运行时规则视为需恢复的现场配置，直到通过冷启动验收。
-6. 若原厂虚拟服务器规则仅绑定 `-i nbif1` 导致内网无法通过公网地址回环访问，在断电恢复或 WAN1 租约变更后执行 `tools/nx1t_nat_loopback.py recover` 补齐独立内存态回环链；详见 [NAT 回环恢复手册](NAT-LOOPBACK-RUNBOOK.md)。
+6. 若原厂虚拟服务器规则仅绑定 `-i nbif1` 导致内网无法通过公网地址回环访问，在断电恢复或 WAN1 租约变更后按现场授权白名单执行 `tools/nx1t_nat_loopback.py recover --allow-ports <PORTS>` 补齐独立内存态回环链；详见 [NAT 回环恢复手册](NAT-LOOPBACK-RUNBOOK.md)。
 
-实机曾用 HTTP 跳转、HTTPS 应用操作和 VPN TCP 握手验证业务转发，VPN 隧道仍待专项验收。[实机结果](../reports/STEP10-PUBLIC-BRIDGE-LIVE-RESULT.md) · [恢复手册](RECOVERY.md) · [NAT 回环](NAT-LOOPBACK-RUNBOOK.md)
+**验收范围说明**：实机已验证 WAN1 的 HTTP→HTTPS 跳转与 Web 反向代理（Caddy / STT 应用）转发及内网 NAT 回环，以及 VPN TCP 握手；VPN 完整隧道验收与独立外部中继/VPS 业务配置不在 NX1-T 路由器验收范围内，另行跟踪。[实机结果](../reports/STEP10-PUBLIC-BRIDGE-LIVE-RESULT.md) · [恢复手册](RECOVERY.md) · [NAT 回环](NAT-LOOPBACK-RUNBOOK.md)
